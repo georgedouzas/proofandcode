@@ -20,7 +20,7 @@ The tutorial SHALL contain, written or as placeholders, the chapters that the ow
 (`openspec/coverage/fundamentals-of-ai.md`), in that record's reading order. Together they SHALL cover modern
 architectures, pretraining and scaling, hardware and parallelism, inference and decoding, quantization and
 compression, fine-tuning, post-training and alignment, reasoning, retrieval, agents, vision-language models, diffusion
-models, and evaluation.
+models, evaluation, and safety and interpretability.
 
 #### Scenario: Checking the chapter list
 - **WHEN** the sidebar is compared with the approved chapter list of the coverage record

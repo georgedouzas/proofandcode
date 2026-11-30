@@ -2,7 +2,7 @@
 
 ## 1. Boundaries (D2, D3)
 
-- [ ] 1.1 Record the boundary with Fundamentals of Machine Learning in the coverage record (task 3.1). List the
+- [x] 1.1 Record the boundary with Fundamentals of Machine Learning in the coverage record (task 3.1). List the
   labels of `sec-sup-transformers`, `sec-sup-large-language-models`, `sec-sup-vision-language-models` and
   `sec-rl-imitation-llm` that Fundamentals of AI links to instead of restating. Verify: each listed label resolves
   with `harvest.py`.
@@ -46,7 +46,7 @@
 
 ## 3. Sources and coverage (D6, D7)
 
-- [ ] 3.1 Write `openspec/coverage/fundamentals-of-ai.md`:
+- [x] 3.1 Write `openspec/coverage/fundamentals-of-ai.md`:
   - the benchmark books of D6, with tables of contents read from the PDFs;
   - the primary papers, mapped as section sources;
   - the mapping to the proposed chapters of D7;
@@ -54,14 +54,14 @@
 
   Verify: every benchmark chapter is mapped or classified, and every topic named in the `ai-tutorial` chapter
   requirement is a chapter or a section, or is left out with a stated reason.
-- [ ] 3.2 Check the primary papers of D6 against the Zotero library. Write `references-proposal.md` in this change
+- [x] 3.2 Check the primary papers of D6 against the Zotero library. Write `references-proposal.md` in this change
   with each missing paper (metadata, tags, collection, PDF source) and show it to the owner. Verify: every D6 paper is
   either found in the library, with its key recorded, or listed in the proposal.
 - [ ] 3.3 After approval, add the approved papers to Zotero with PDFs through the desktop connector, with citation
   keys, bib entries in `references/references.bib` (with `zotero` and `zoteropdf`), and `tutorial-reading-note` child
   notes. Rebuild the semantic index incrementally (`update-db --fulltext --no-openai-batch` on a checkpointed copy).
   Verify: each new key resolves with `zotero_search_by_citation_key`, and a topic search finds the new papers.
-- [ ] 3.4 The owner approves the chapter list. Record any rejected proposals with their reasons, and update the
+- [x] 3.4 The owner approves the chapter list. Record any rejected proposals with their reasons, and update the
   `ai-tutorial` chapter requirement if the list differs from D7. Verify: the record states the approval date and the
   final ordered list.
 

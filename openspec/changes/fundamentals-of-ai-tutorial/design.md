@@ -224,7 +224,11 @@ then how it is trained, then how it runs, then how it is adapted, then what is b
 | 10 | agents | The tool-calling loop (ReAct); function calling and structured outputs; planning and reflection; memory; multi-agent patterns; tool protocols (MCP); evaluating agents |
 | 11 | vision-language-models | ViT; contrastive image-text pretraining (CLIP); connecting encoders to LLMs (LLaVA-style); multimodal tokenization |
 | 12 | diffusion-and-flow-models | DDPM; score matching and the SDE view; DDIM; classifier-free guidance; latent diffusion; flow matching; diffusion transformers |
-| 13 | evaluation-and-safety | Benchmarks and contamination; LLM-as-judge; calibration; red-teaming and jailbreaks; basic interpretability; the limits of evaluation |
+| 13 | evaluation | Benchmarks and contamination; LLM-as-judge; calibration; the limits of evaluation |
+| 14 | safety-and-interpretability | Red-teaming and jailbreaks; bias, toxicity and privacy; probing, the logit lens and circuits; sparse autoencoders |
+
+Approved by the owner on 2026-11-30 from the coverage record: the thirteen chapters above with chapter 13 split in two
+(evaluation, then safety-and-interpretability), fourteen chapters in all.
 
 **D8. Pilot.**
 - Chapter 1, modern-architectures, is written first as the pilot, in the same way as the earlier tutorials' pilots.
