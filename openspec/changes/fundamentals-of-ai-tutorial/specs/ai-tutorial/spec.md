@@ -16,8 +16,8 @@ to all tutorials. Previous and next links SHALL stay within the tutorial.
   prerequisites, with links
 
 ### Requirement: Fundamentals of AI chapters
-The tutorial SHALL contain, written or as placeholders, the chapters that the owner approves in its coverage record
-(`openspec/coverage/fundamentals-of-ai.md`), in that record's reading order. Together they SHALL cover modern
+The tutorial SHALL contain, written or as placeholders, the chapters approved in
+`openspec/coverage/fundamentals-of-ai.md`, in its reading order. Together they SHALL cover modern
 architectures, pretraining and scaling, hardware and parallelism, inference and decoding, quantization and
 compression, fine-tuning, post-training and alignment, reasoning, retrieval, agents, vision-language models, diffusion
 models, evaluation, and safety and interpretability.
