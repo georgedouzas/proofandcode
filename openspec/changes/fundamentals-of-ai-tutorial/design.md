@@ -116,6 +116,11 @@ See proposal.md for why. The relevant current state:
   its chapters or this repository. The chapter's report and the coverage record list the blocking issues; the chapter
   resumes once the owner releases the feature and the pin is bumped. The other chapters' sections that are not
   blocked can go on meanwhile.
+- **Theory first (owner, 2026-11-30).** The owner reads a chapter's theory before implementing the issues its code
+  needs. So a chapter may be written with its prose, statements, proofs, examples and exercises complete while each
+  blocked Python tab holds a `::: {.code-pending}` note: "Pending scikit-ai #N: <what the code will compute>". When
+  the issues are released, the notes are replaced by code and recorded outputs; the chapter is added to `_raised.txt`
+  only then.
 - **Feature gaps.** Gaps found while planning were filed on 2026-11-27, and the owner implements them:
   - #9 pinned revisions and offline runs;
   - #10 local LoRA and QLoRA fine-tuning;

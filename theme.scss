@@ -1267,3 +1267,21 @@ nav[role="doc-toc"] > ul > li:only-child {
     margin: -0.55rem 0 0.35rem -0.75rem;
   }
 }
+
+// A code tab whose code waits for a library feature (Fundamentals of AI): it names the issues it waits on.
+div.code-pending {
+  margin: 0.5rem 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px dashed var(--site-border);
+  border-radius: 6px;
+  color: var(--site-muted);
+  font-size: 0.9em;
+}
+div.code-pending::before {
+  content: "Code pending";
+  display: block;
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
