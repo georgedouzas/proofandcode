@@ -4,6 +4,51 @@ pagetitle: "Modern architectures"
 
 # Modern architectures {#sec-modern-architectures}
 
-This chapter is in preparation.
+The transformer of [Fundamentals of Machine Learning](../../fundamentals-of-machine-learning/supervised-learning/sup-transformers.qmd)
+is an encoder and a decoder joined by cross-attention, with sinusoidal positions, post-norm blocks and a feed-forward
+layer four times as wide as the model. The language models in use today keep its attention and change almost
+everything around it. They keep only the decoder and train it to predict the next token at every position at once.
+They normalise before each block rather than after it, and use cheaper normalisations and gated feed-forward layers.
+They rotate queries and keys to encode relative positions, and share keys and values across heads so that the cache
+of past tokens fits in memory. Some route each token to a few of many feed-forward experts. Others replace attention
+by a linear recurrence altogether, and a rescaling of positions lets a model read contexts longer than those it was
+trained on.
 
-<!-- Planned: the decoder-only transformer, normalisation, positional encodings, attention variants, mixture of experts, state-space models and long context. Sections, sources and blocking scikit-ai issues: openspec/coverage/fundamentals-of-ai.md -->
+This chapter takes these changes one at a time and asks what each one buys, in parameters, in floating-point
+operations, in memory or in stability, and proves it. It follows the textbooks of
+@bishop2024deeplearning [Ch. 12], @raschkaBuildLargeLanguage2025 [Chs. 2-4], @kamathLargeLanguageModels2024 [Chs. 2
+and 10] and @sansevieroHandsOnGenerativeAI2025 [Ch. 10], and the papers that introduced the changes: RMSNorm
+[@zhangRootMeanSquare2019], pre-norm [@xiongLayerNormalizationTransformer2020], gated feed-forward layers
+[@shazeerGLUVariantsImprove2020], rotary embeddings [@suRoFormerEnhancedTransformer2021], ALiBi
+[@pressTrainShortTest2021], multi-query and grouped-query attention [@shazeerFastTransformerDecoding2019;
+@ainslieGQATrainingGeneralized2023], mixtures of experts [@shazeerOutrageouslyLargeNeural2017;
+@fedusSwitchTransformersScaling2021], state-space models [@guEfficientlyModelingLong2021;
+@guMambaLinearTimeSequence2023] and position interpolation [@chenExtendingContextWindow2023]. Where a paper's
+statement or proof is wrong, the section says so and proves a corrected version. The running example is a small open
+model, SmolLM2-135M, whose configuration combines most of the changes. Every statement is followed by ten examples and
+ten exercises with hidden solutions.
+
+The code of this chapter reads the internals of real models and trains small ones from configurations. It waits for
+features of [scikit-ai](https://github.com/georgedouzas/scikit-ai) that are not released yet, so each Python tab
+names the issue it waits on and says what the code will compute.
+
+The sections, in order:
+
+- @sec-decoder-only-models defines masked attention and the attention patterns of encoder-only, decoder-only and
+  prefix models, proves that a causal model yields all next-token distributions in one pass, and counts its
+  parameters exactly.
+- @sec-residual-stream-and-normalisation defines LayerNorm and RMSNorm, the residual stream and gated feed-forward
+  layers, proves their invariances and the growth of the stream under pre-norm, and proves the width that keeps a
+  gated layer the size of an ungated one.
+- @sec-positional-encodings proves that attention without positions is permutation-equivariant, defines learned,
+  rotary and ALiBi positions, and proves that rotary scores depend only on relative position.
+- @sec-attention-variants defines grouped-query and sliding-window attention and proves their costs in operations, in
+  memory and in the size of the key-value cache.
+- @sec-mixture-of-experts defines the sparsely gated mixture of experts and proves its gate properties, its total and
+  active parameter counts, the behaviour of its load-balancing loss and the tokens dropped at a given capacity.
+- @sec-state-space-models defines linear and selective state-space models, proves their discretisation, the
+  equivalence of the recurrent and convolutional views, and the associative scan that computes a selective model in
+  parallel.
+- @sec-long-context defines length extrapolation, proves why learned and rotary positions fail beyond the training
+  length and why ALiBi behaves as a window, and proves a corrected bound for position interpolation.
+- @sec-modern-architectures-exercises closes with ten exercises that combine the sections.

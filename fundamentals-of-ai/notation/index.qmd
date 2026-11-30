@@ -42,4 +42,8 @@ These symbols depart from the shared tables, or have two meanings that meet in t
 | $D$ | number of layers, as in Fundamentals of Machine Learning. In scaling laws, $N$ and $D$ are the parameter and token counts of Kaplan and Hoffmann; there the depth is written $n_{\text{layer}}$ |
 | $\beta$, $\beta_t$ | without an index, the KL strength of post-training (DPO, RLHF); with a step index, the diffusion noise schedule |
 | $k$ | number of experts per token, or the $k$ of top-$k$ sampling and retrieval; the chapter says which |
+| $\mathbf h_t$ | without a layer index, the state of a recurrent or state-space model, as in Fundamentals of Machine Learning; $\mathbf h_t^{(l)}$ with one is the residual stream |
+| $\mathbf B$, $\mathbf D$ (bold) | input and feed-forward matrices of a state-space model, unrelated to the batch size $B$ and the layer count $D$ |
+| $\sigma$ | the logistic sigmoid or an activation; $\sigma(\mathbf x)$ of a vector in a normalisation is its standard deviation |
+| $\varepsilon$ | inside a normalisation, the small constant added to the variance |
 | $\alpha$ | scaling of a LoRA update, $\Delta\mathbf W \cdot \alpha / r$; $\alpha_t$ with a step index belongs to the diffusion schedule |

@@ -1,0 +1,2360 @@
+---
+pagetitle: "Mixture of experts"
+---
+
+# Mixture of experts {#sec-mixture-of-experts}
+
+The feed-forward sublayer of the transformer block (@sec-sup-transformers) holds most of a dense model's parameters,
+and every token passes through all of them. A mixture-of-experts layer replaces that sublayer by many feed-forward
+networks, the experts, and a small router that sends each token to a few of them. The number of parameters then grows
+with the number of experts while the computation spent on one token grows only with the number of experts it visits.
+Shazeer and his coauthors introduced the sparsely gated layer with top-$k$ routing [@shazeerOutrageouslyLargeNeural2017,
+Sec. 2]; the Switch Transformer simplified it to one expert per token and placed it inside the transformer
+[@fedusSwitchTransformersScaling2021, Sec. 2]; Mixtral made it the architecture of a widely used open model
+[@kamathLargeLanguageModels2024, Sec. 2.6.4]. Fundamentals of Machine Learning mentions the idea in a few lines
+(@sec-sup-large-language-models); this section states it and derives its arithmetic.
+
+The section has five units. The first defines the layer and its gating, the second proves what top-$k$ gating does to
+the router's probabilities, and the third counts the parameters a token uses against those the model stores. The last
+two treat the problem that sparse routing creates: experts that receive too many tokens. The fourth unit studies the
+auxiliary loss that spreads tokens over the experts, and the fifth the fixed buffer of each expert, its capacity, and
+the tokens it drops when a batch is routed unevenly.
+
+For more on this topic, see @kamathLargeLanguageModels2024 [Sec. 2.6.4], @sansevieroHandsOnGenerativeAI2025 [Ch. 10,
+"Mixture of Experts"], @shazeerOutrageouslyLargeNeural2017 and @fedusSwitchTransformersScaling2021.
+
+## The sparsely gated mixture-of-experts layer
+
+The feed-forward sublayer acts on each position separately, so it can be replaced by any map from $\mathbb R^d$ to
+$\mathbb R^d$ without changing the rest of the block. A mixture of experts keeps $E$ such maps with separate parameters
+and lets a learned router choose, for each token, which $k$ of them to evaluate and how to weight their outputs
+[@shazeerOutrageouslyLargeNeural2017, Sec. 2, Eq. (1)]. Only the chosen experts are computed, which is where the saving
+comes from; the price is a choice that is discrete and therefore not differentiable everywhere.
+
+:::: {.statement-box}
+::: {#def-moe-layer}
+#### Sparsely gated mixture-of-experts layer
+
+Let $d \geq 1$ and $1 \leq k \leq E$. A **sparsely gated mixture-of-experts layer** (MoE layer) of width $d$ consists of:
+
+1. $E$ **experts** $\mathrm{FFN}_1, \dots, \mathrm{FFN}_E : \mathbb R^d \to \mathbb R^d$, feed-forward networks of the same
+   architecture with separate parameters;
+2. a **router**, a matrix $\mathbf W_{\mathrm r} \in \mathbb R^{E \times d}$, which gives a token vector
+   $\mathbf x \in \mathbb R^d$ the **router logits** $\mathbf s(\mathbf x) = \mathbf W_{\mathrm r}\mathbf x$ and the
+   **router probabilities** $p_i(\mathbf x) = e^{s_i(\mathbf x)} / \sum_{j=1}^{E} e^{s_j(\mathbf x)}$;
+3. **top-$k$ gating**: the set $\mathcal T(\mathbf x)$ of the $k$ indices with the largest logits (ties broken in favour
+   of the smaller index) and the **gates**
+   $$
+   g_i(\mathbf x) = \frac{e^{s_i(\mathbf x)}}{\sum_{j \in \mathcal T(\mathbf x)} e^{s_j(\mathbf x)}} \quad (i \in \mathcal T(\mathbf x)),
+   \qquad g_i(\mathbf x) = 0 \quad (i \notin \mathcal T(\mathbf x)).
+   $$
+
+Its output is
+$$
+\mathrm{MoE}(\mathbf x) = \sum_{i \in \mathcal T(\mathbf x)} g_i(\mathbf x)\, \mathrm{FFN}_i(\mathbf x),
+$$ {#eq-moe-output}
+and the token is **routed** to the experts of $\mathcal T(\mathbf x)$. In **noisy top-$k$ gating**, used during training,
+the logits are replaced by $\tilde s_i(\mathbf x) = s_i(\mathbf x) + \varepsilon_i\, \mathrm{softplus}\big((\mathbf W_{\text{noise}}\mathbf x)_i\big)$,
+where $\mathbf W_{\text{noise}} \in \mathbb R^{E \times d}$ is trained and $\varepsilon_1, \dots, \varepsilon_E$ are independent
+standard normal variables drawn afresh for every token.
+:::
+
+::::
+
+The definition follows Shazeer's Eqs. (1) and (3)-(5) and Kamath's Eqs. (2.39)-(2.40)
+[@shazeerOutrageouslyLargeNeural2017, Sec. 2.1; @kamathLargeLanguageModels2024, Sec. 2.6.4.2]. Both write the router as
+$\mathbf x \cdot \mathbf W_g$ with a row vector $\mathbf x$, which is the transpose of the convention used here. In a
+transformer, $\mathbf x$ is the normalised residual-stream vector of one position, and the MoE layer takes the place of
+the block's feed-forward sublayer, so the attention sublayer and the norms stay shared by all tokens
+[@sansevieroHandsOnGenerativeAI2025, Ch. 10, p. 354].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The simplest case evaluates the definition by hand on four logits. It shows the three steps of top-$k$ gating: sort the
+logits, keep the largest $k$, and apply the softmax to the survivors only.
+
+::: {#exm-moe-two-of-four}
+#### Two of four experts
+
+Let $E = 4$, $k = 2$ and $\mathbf s(\mathbf x) = (2, 1, 0, -1)$. The two largest logits are those of experts $1$ and $2$, so
+$\mathcal T(\mathbf x) = \{1, 2\}$ and
+$$
+g_1 = \frac{e^2}{e^2 + e} = \frac{1}{1 + e^{-1}} = 0.731, \qquad g_2 = \frac{e}{e^2 + e} = 0.269, \qquad g_3 = g_4 = 0 .
+$$
+The output is $0.731\,\mathrm{FFN}_1(\mathbf x) + 0.269\,\mathrm{FFN}_2(\mathbf x)$; experts $3$ and $4$ are not evaluated.
+:::
+
+Taking $k = E$ removes the sparsity and gives back the classical mixture of experts. It is the softmax gating that Shazeer
+starts from before adding sparsity and noise.
+
+::: {#exm-moe-dense-gating}
+#### Dense softmax gating
+
+With $k = E$ every index is selected, $\mathcal T(\mathbf x) = \{1, \dots, E\}$, and $g_i(\mathbf x) = p_i(\mathbf x)$: the
+gates are the full softmax of the logits, Shazeer's $G_\sigma(\mathbf x) = \mathrm{Softmax}(\mathbf x \cdot \mathbf W_g)$
+[@shazeerOutrageouslyLargeNeural2017, Sec. 2.1, Eq. (2)]. Every expert is evaluated for every token, so the layer costs
+$E$ feed-forward networks per token; the saving of an MoE layer comes entirely from taking $k < E$.
+:::
+
+The opposite extreme is one expert per token. It shows a weakness of the renormalised gate, which the Switch Transformer
+avoids by changing the gate.
+
+::: {#exm-moe-top-one}
+#### One expert per token
+
+With $k = 1$ and the logits $(2, 1, 0, -1)$ of @exm-moe-two-of-four, $\mathcal T(\mathbf x) = \{1\}$ and $g_1 = e^2/e^2 = 1$,
+so $\mathrm{MoE}(\mathbf x) = \mathrm{FFN}_1(\mathbf x)$ whatever the router's confidence; the router probability of expert $1$
+is $p_1 = 0.644$. The Switch Transformer routes to one expert but multiplies its output by the router probability,
+$\mathbf y = p_i(\mathbf x)\,\mathrm{FFN}_i(\mathbf x)$ [@fedusSwitchTransformersScaling2021, Sec. 2.1, Eq. (2)], here
+$0.644\,\mathrm{FFN}_1(\mathbf x)$. The renormalised gate of the definition is constant equal to one, so the router would
+receive no gradient through it.
+:::
+
+Ties among logits have probability zero for a continuous input, but they occur in hand-made examples and at
+initialisation. The tie rule of the definition makes the selected set well defined.
+
+::: {#exm-moe-ties}
+#### A tie at the boundary
+
+Let $E = 4$, $k = 2$ and $\mathbf s = (1, 1, 1, 0)$. Three experts share the largest logit; the rule keeps the smaller
+indices, $\mathcal T = \{1, 2\}$, and $g_1 = g_2 = 1/2$, although expert $3$ has the same logit. Another rule would select
+$\{1, 3\}$ or $\{2, 3\}$ with the same gate values, so only which experts are evaluated depends on the rule.
+:::
+
+Mixtral is the MoE model that Kamath describes in detail. Its layer is the definition with particular values of $E$ and $k$
+and a particular expert architecture.
+
+::: {#exm-moe-mixtral-layer}
+#### The Mixtral layer
+
+In Mixtral 8x7B every feed-forward sublayer is an MoE layer with $E = 8$ experts, of which $k = 2$ are used per token, and
+each expert is a SwiGLU feed-forward block, so that
+$\mathbf y = \sum_{i=0}^{7} \mathrm{Softmax}(\mathrm{Top2}(\mathbf x \cdot \mathbf W_g))_i \cdot \mathrm{SwiGLU}_i(\mathbf x)$
+[@kamathLargeLanguageModels2024, Sec. 2.6.4.2, Eq. (2.41)]. Each token is processed by two of the eight SwiGLU blocks, with
+the gates of @def-moe-layer for $k = 2$.
+:::
+
+One token at a time hides what happens in a batch. Four tokens with different logits show that the experts receive
+different numbers of tokens even when nothing is wrong with the router.
+
+::: {#exm-moe-batch-routing}
+#### Routing a batch of four tokens
+
+Let $E = 4$, $k = 2$ and four tokens with logits $(2, 1, 0, -1)$, $(0.5, 1.5, 1.0, -0.5)$, $(1.2, 0.3, -0.2, 0.9)$ and
+$(1.0, 1.4, -1, 0.2)$. Their selected sets are $\{1, 2\}$, $\{2, 3\}$, $\{1, 4\}$ and $\{1, 2\}$. Expert $1$ receives three
+tokens, expert $2$ three, experts $3$ and $4$ one each: $km = 8$ assignments, spread $3, 3, 1, 1$ instead of $2, 2, 2, 2$.
+Uneven loads are the subject of the last two units of this section.
+:::
+
+Noise makes the choice of experts random. On two experts its effect can be computed in closed form, and it shows why Shazeer
+says that noise helps with load balancing.
+
+::: {#exm-moe-noisy-two}
+#### Noise lets a second expert win
+
+Let $E = 2$, $k = 1$, logits $\mathbf s = (1, 0.8)$, and noise scales $\sigma_1 = \sigma_2 = \mathrm{softplus}(0) = \ln 2 = 0.693$
+(a zero $\mathbf W_{\text{noise}}$). Without noise expert $2$ is never chosen. With noise it is chosen when
+$0.8 + \sigma\varepsilon_2 > 1 + \sigma\varepsilon_1$, that is when $\varepsilon_2 - \varepsilon_1 > 0.2/\sigma$; since
+$\varepsilon_2 - \varepsilon_1$ is normal with variance $2$, this has probability $\Phi(-0.2/(\sqrt 2\,\sigma)) = \Phi(-0.204) = 0.419$,
+where $\Phi$ is the standard normal distribution function. Tokens near the boundary are shared between the two experts
+[@shazeerOutrageouslyLargeNeural2017, Sec. 2.1].
+:::
+
+Shazeer initialises the router and the noise matrix at zero, so that the experts start with equal loads. The noisy gating of
+the definition then reduces to a uniformly random choice.
+
+::: {#exm-moe-zero-init}
+#### Zero initialisation routes at random
+
+With $\mathbf W_{\mathrm r} = \mathbf W_{\text{noise}} = \mathbf 0$ the noisy logits are $\tilde s_i = (\ln 2)\,\varepsilon_i$, independent
+and identically distributed. Their order is a uniformly random permutation, so the selected set is a uniformly random
+$k$-subset of the experts and each expert receives a given token with probability $k/E$. Shazeer chooses this
+initialisation "to avoid out-of-memory errors", since "the soft constraints need some time to work"
+[@shazeerOutrageouslyLargeNeural2017, App. A].
+:::
+
+The choice of experts changes abruptly when two logits cross. A one-dimensional example makes the resulting jump of the
+output visible, which Shazeer calls "theoretically scary discontinuities" [@shazeerOutrageouslyLargeNeural2017, Sec. 2.1].
+
+::: {#exm-moe-discontinuity}
+#### A jump in the output
+
+Let $d = 1$, $E = 2$, $k = 1$, router logits $\mathbf s(x) = (x, 0)$ and experts $\mathrm{FFN}_1(x) = x + 1$,
+$\mathrm{FFN}_2(x) = x - 1$. For $x \geq 0$ the token goes to expert $1$ and the output is $x + 1$; for $x < 0$ it goes to
+expert $2$ and the output is $x - 1$, a jump of $2$ at $x = 0$. Switch gating gives $p_1(x)(x+1) = (x+1)/(1+e^{-x})$ for
+$x \geq 0$ and $p_2(x)(x-1) = (x-1)/(1+e^{x})$ for $x < 0$, with limits $1/2$ and $-1/2$ at $0$: the jump is halved but
+remains.
+:::
+
+Shazeer's own layer sits between two recurrent layers rather than in a transformer, but its sizes show the scale the
+definition was built for. The last example combines the definition with a first count of parameters.
+
+::: {#exm-moe-shazeer-sizes}
+#### Shazeer's language-modelling layer
+
+Each expert is a feed-forward network with one ReLU hidden layer of $1024$ units between inputs and outputs of size $512$,
+so it has $512 \cdot 1024 + 1024 \cdot 512 = 1\,048\,576$ parameters; the flat layers have $E = 4$, $32$ or $256$ experts and
+$k = 4$ [@shazeerOutrageouslyLargeNeural2017, App. C.1]. With $E = 256$ the layer stores about $268$ million expert parameters,
+but each token evaluates four experts, about $4$ million multiply-adds, whatever $E$ is. Shazeer reports models with up to
+$4096$ experts at this fixed cost per token [@shazeerOutrageouslyLargeNeural2017, Sec. 5.1].
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise applies the definition to six logits. It asks for the selected set, the gates and the router probability
+of the selected experts.
+
+::: {#exr-moe-six-logits}
+#### Gates for six logits
+
+Let $E = 6$, $k = 2$ and $\mathbf s(\mathbf x) = (0.5, 2.0, -1.0, 1.5, 0.0, -0.5)$. Find $\mathcal T(\mathbf x)$, the gates and
+the output of the layer.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The two largest logits are $s_2 = 2.0$ and $s_4 = 1.5$, so $\mathcal T(\mathbf x) = \{2, 4\}$. The gates are
+$g_2 = e^{2}/(e^{2} + e^{1.5}) = 1/(1 + e^{-0.5}) = 0.6225$ and $g_4 = 1 - g_2 = 0.3775$, the others zero, and
+$\mathrm{MoE}(\mathbf x) = 0.6225\,\mathrm{FFN}_2(\mathbf x) + 0.3775\,\mathrm{FFN}_4(\mathbf x)$. Only the difference
+$s_2 - s_4 = 0.5$ enters the gates.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: builds a six-expert top-2 MoE layer from a configuration, sets its router so that a token has
+these logits, and reads the selected experts and gates the layer reports.
+:::
+::::
+:::
+
+The output of the layer is a weighted combination of expert outputs. The second exercise proves that the weights form a
+probability vector on the selected experts and draws a bound from it.
+
+::: {#exr-moe-convex}
+#### The output is a convex combination
+
+Prove that $g_i(\mathbf x) > 0$ for $i \in \mathcal T(\mathbf x)$ and $\sum_{i} g_i(\mathbf x) = 1$. Deduce that
+$\lVert \mathrm{MoE}(\mathbf x) \rVert \leq \max_{i \in \mathcal T(\mathbf x)} \lVert \mathrm{FFN}_i(\mathbf x) \rVert$ for any
+norm.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For $i \in \mathcal T$ the numerator $e^{s_i}$ and the denominator, a finite sum of positive numbers, are positive, so
+$g_i > 0$. Summing over $\mathcal T$ gives $\sum_{i \in \mathcal T} e^{s_i} / \sum_{j \in \mathcal T} e^{s_j} = 1$, and the
+other gates vanish. By the triangle inequality and homogeneity,
+$\lVert \sum_{i \in \mathcal T} g_i \mathrm{FFN}_i(\mathbf x) \rVert \leq \sum_{i \in \mathcal T} g_i \lVert \mathrm{FFN}_i(\mathbf x) \rVert
+\leq \big(\sum_{i \in \mathcal T} g_i\big) \max_{i \in \mathcal T} \lVert \mathrm{FFN}_i(\mathbf x) \rVert = \max_{i \in \mathcal T} \lVert \mathrm{FFN}_i(\mathbf x) \rVert$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: checks on a small random MoE layer that the gates of every token of a batch are positive on
+the selected experts and sum to one.
+:::
+::::
+:::
+
+Sparsity is the point of the layer. The third exercise makes precise which parameters a token's output depends on and
+counts the expert evaluations of a batch.
+
+::: {#exr-moe-sparsity}
+#### What a token's output depends on
+
+Show that $\mathrm{MoE}(\mathbf x)$ does not depend on the parameters of the experts outside $\mathcal T(\mathbf x)$. A batch
+of $m$ tokens passes through the layer; how many expert evaluations does it need, and how does this compare with a dense
+feed-forward layer?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mathcal T(\mathbf x)$ and the gates depend only on $\mathbf W_{\mathrm r}$ and $\mathbf x$, and
+@eq-moe-output sums over $\mathcal T(\mathbf x)$ only, so changing the parameters of an expert $j \notin \mathcal T(\mathbf x)$
+leaves every term unchanged. Each token therefore needs exactly $k$ expert evaluations and the batch $km$, against $m$
+evaluations of one larger network for a dense layer. If the experts have the shape of the dense sublayer, the MoE layer
+costs $k$ times the dense one per token, plus the router, while storing $E$ times its parameters.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: perturbs the weights of an expert that a token did not select and checks that the layer's
+output for that token is unchanged.
+:::
+::::
+:::
+
+The fourth exercise turns the count of the third into the batch each expert sees. This is Shazeer's shrinking batch
+problem, which drives the way MoE layers are distributed over devices.
+
+::: {#exr-moe-shrinking-batch}
+#### The shrinking batch
+
+Suppose each token's selected set is a uniformly random $k$-subset, independently of the other tokens. Show that an expert
+receives on average $km/E$ of a batch of $m$ tokens. With $E = 64$, $k = 2$ and $m = 4096$ tokens per device, how large is an
+expert's batch on one device, and on $16$ devices whose batches are combined for the MoE layer?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The number of $k$-subsets containing a given expert is $\binom{E-1}{k-1}$, so a token selects it with probability
+$\binom{E-1}{k-1}/\binom{E}{k} = k/E$; by linearity of expectation the expert receives $mk/E$ tokens on average. Here
+$4096 \cdot 2/64 = 128$ tokens on one device. Combining the batches of $16$ devices, as Shazeer's mixed data and model
+parallelism does, gives $16 \cdot 128 = 2048$, his "factor of $d$ improvement in expert batch size"
+[@shazeerOutrageouslyLargeNeural2017, Sec. 3.1].
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: routes a batch of 4096 tokens through a 64-expert top-2 layer at initialisation and prints the
+mean and spread of the per-expert token counts.
+:::
+::::
+:::
+
+Noise turns the choice between two experts into a probability. The fifth exercise derives it in general, extending the
+numbers of @exm-moe-noisy-two.
+
+::: {#exr-moe-noisy-pair}
+#### Noisy choice between two experts
+
+Let $E = 2$, $k = 1$ and noise scales $\sigma_1, \sigma_2 > 0$ in noisy top-$k$ gating. Prove that expert $2$ is selected with
+probability $\Phi\big((s_2 - s_1)/\sqrt{\sigma_1^2 + \sigma_2^2}\big)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Expert $2$ is selected when $s_2 + \sigma_2\varepsilon_2 > s_1 + \sigma_1\varepsilon_1$ (a tie has probability zero), that is
+when $\sigma_1\varepsilon_1 - \sigma_2\varepsilon_2 < s_2 - s_1$. The left-hand side is a sum of independent centred normal
+variables, so it is normal with mean $0$ and variance $\sigma_1^2 + \sigma_2^2$, and dividing by its standard deviation gives
+the probability $\Phi\big((s_2 - s_1)/\sqrt{\sigma_1^2 + \sigma_2^2}\big)$. For $s = (1, 0.8)$ and $\sigma_1 = \sigma_2 = \ln 2$ this is
+$\Phi(-0.204) = 0.419$, as in @exm-moe-noisy-two.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: draws many noisy routings of one token through a two-expert layer in training mode and
+compares the frequency of expert 2 with the formula.
+:::
+::::
+:::
+
+Shazeer needs the probability that an expert is selected as a differentiable function, to build his load estimate. The
+sixth exercise derives his formula for it.
+
+::: {#exr-moe-shazeer-probability}
+#### Shazeer's selection probability
+
+In noisy top-$k$ gating, fix the noise of every expert except $i$, and let $\theta$ be the $k$-th largest of the noisy logits
+$\tilde s_j$, $j \neq i$. Prove that expert $i$ is selected with probability
+$\Phi\big((s_i - \theta)/\sigma_i\big)$, where $\sigma_i = \mathrm{softplus}((\mathbf W_{\text{noise}}\mathbf x)_i)$
+[@shazeerOutrageouslyLargeNeural2017, App. A, Eq. (9)].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Expert $i$ is among the $k$ largest noisy logits exactly when fewer than $k$ of the others exceed $\tilde s_i$, that is when
+$\tilde s_i > \theta$ (equality has probability zero, since $\tilde s_i$ has a density). With the other noises fixed, $\theta$ is
+a constant and $\tilde s_i = s_i + \sigma_i\varepsilon_i$ with $\varepsilon_i$ standard normal, so
+$\Pr(\tilde s_i > \theta) = \Pr(\varepsilon_i > (\theta - s_i)/\sigma_i) = 1 - \Phi((\theta - s_i)/\sigma_i) = \Phi((s_i - \theta)/\sigma_i)$
+by the symmetry of the normal law. The result is smooth in $s_i$ and $\sigma_i$, which is why Shazeer sums it over a batch to
+obtain a differentiable load [@shazeerOutrageouslyLargeNeural2017, App. A, Eq. (10)].
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: fixes the noise of all but one expert of a small noisy-gated layer, resamples the remaining
+noise many times, and compares the selection frequency with the formula.
+:::
+::::
+:::
+
+The seventh exercise proves the claim of @exm-moe-zero-init. It needs only the symmetry of independent and identically
+distributed noise, not the normal law.
+
+::: {#exr-moe-zero-init}
+#### Uniform routing at initialisation
+
+Prove that if $\mathbf W_{\mathrm r} = \mathbf W_{\text{noise}} = \mathbf 0$, every $k$-subset of the experts is selected with
+probability $1/\binom{E}{k}$, and every expert with probability $k/E$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The noisy logits $\tilde s_i = (\ln 2)\varepsilon_i$ are independent with a common continuous law, so with probability one they
+are distinct, and their joint law is invariant under permutations of the indices. Hence for two $k$-subsets $A$ and $B$, a
+permutation $\pi$ with $\pi(A) = B$ maps the event "the $k$ largest are indexed by $A$" to the event for $B$ without changing
+its probability. The $\binom{E}{k}$ events partition the sample space up to a null set and have equal probabilities, so each
+has probability $1/\binom{E}{k}$. An expert lies in $\binom{E-1}{k-1}$ subsets, so it is selected with probability
+$\binom{E-1}{k-1}/\binom{E}{k} = k/E$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: builds a noisy-gated layer with zero router and noise weights and tabulates the selected
+subsets of many random tokens.
+:::
+::::
+:::
+
+A dense feed-forward sublayer can itself be read as a mixture of experts. The eighth exercise makes this exact, which shows
+that the definition contains the dense block as a special case.
+
+::: {#exr-moe-dense-as-moe}
+#### A dense layer is a mixture of experts
+
+Let $\mathrm{FFN}(\mathbf x) = \mathbf W_2\,\phi(\mathbf W_1\mathbf x)$ with $\mathbf W_1 \in \mathbb R^{d_{\text{ff}} \times d}$,
+$\mathbf W_2 \in \mathbb R^{d \times d_{\text{ff}}}$, $\phi$ applied entrywise and $d_{\text{ff}} = E d_e$. Show that $\mathrm{FFN}$
+is an MoE layer with $k = E$, $\mathbf W_{\mathrm r} = \mathbf 0$ and $E$ experts of hidden width $d_e$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Split the rows of $\mathbf W_1$ into $E$ blocks $\mathbf W_1^{(i)} \in \mathbb R^{d_e \times d}$ and the columns of $\mathbf W_2$ into
+the matching blocks $\mathbf W_2^{(i)} \in \mathbb R^{d \times d_e}$. Since $\phi$ acts entrywise,
+$\phi(\mathbf W_1\mathbf x)$ is the stack of the $\phi(\mathbf W_1^{(i)}\mathbf x)$, and block multiplication gives
+$\mathrm{FFN}(\mathbf x) = \sum_{i=1}^{E} \mathbf W_2^{(i)}\phi(\mathbf W_1^{(i)}\mathbf x)$. With $\mathbf W_{\mathrm r} = \mathbf 0$ all
+logits are zero, $k = E$ selects every expert and each gate is $1/E$. Taking
+$\mathrm{FFN}_i(\mathbf x) = E\,\mathbf W_2^{(i)}\phi(\mathbf W_1^{(i)}\mathbf x)$ makes @eq-moe-output equal to the sum above.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a dense feed-forward layer and the eight-expert layer obtained by splitting it, and checks
+that the two give the same output on random inputs.
+:::
+::::
+:::
+
+The ninth exercise turns @exm-moe-discontinuity into a statement. It identifies exactly when the output of a two-expert
+top-1 layer is continuous at a point where the routing changes.
+
+::: {#exr-moe-continuity}
+#### When does routing make the output jump
+
+Let $E = 2$, $k = 1$, with continuous experts and router rows $\mathbf w_1 \neq \mathbf w_2$. Let $\mathbf x_0$ satisfy
+$s_1(\mathbf x_0) = s_2(\mathbf x_0)$. Prove that $\mathrm{MoE}$ is continuous at $\mathbf x_0$ if and only if
+$\mathrm{FFN}_1(\mathbf x_0) = \mathrm{FFN}_2(\mathbf x_0)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $\mathbf u = \mathbf w_1 - \mathbf w_2 \neq \mathbf 0$, so that $s_1 - s_2 = \mathbf u^\top\mathbf x$ and $\mathbf u^\top\mathbf x_0 = 0$.
+Along $\mathbf x_0 + t\mathbf u$ we have $s_1 - s_2 = t\lVert \mathbf u\rVert^2$, so the token goes to expert $1$ for $t \geq 0$ and
+to expert $2$ for $t < 0$, and the gate is one. The limits as $t \to 0^+$ and $t \to 0^-$ are $\mathrm{FFN}_1(\mathbf x_0)$ and
+$\mathrm{FFN}_2(\mathbf x_0)$ by continuity of the experts; if they differ, $\mathrm{MoE}$ is not continuous at $\mathbf x_0$.
+Conversely, if they are equal, then near $\mathbf x_0$ the output is $\mathrm{FFN}_1(\mathbf x)$ or $\mathrm{FFN}_2(\mathbf x)$,
+and both tend to the common value $\mathrm{MoE}(\mathbf x_0)$, so $\mathrm{MoE}$ is continuous there.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: evaluates a two-expert top-1 layer along a line crossing the routing boundary and prints the
+output on both sides of the crossing.
+:::
+::::
+:::
+
+The last exercise computes how the gates respond to the logits while the selected set stays fixed. It explains why
+Shazeer requires $k > 1$ and why Switch uses the router probability as the gate.
+
+::: {#exr-moe-gate-jacobian}
+#### The derivative of the gates
+
+On an open set of logits where $\mathcal T$ is constant, prove that $\partial g_i/\partial s_j = g_i(\delta_{ij} - g_j)$ for
+$i, j \in \mathcal T$ and $\partial g_i / \partial s_j = 0$ if $i \notin \mathcal T$ or $j \notin \mathcal T$. Deduce that for $k = 1$
+the router gets no gradient through the gates, whereas the Switch gate $p_i$ has
+$\partial p_i/\partial s_j = p_i(\delta_{ij} - p_j)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+On such a set, $(g_i)_{i \in \mathcal T}$ is the softmax of $(s_i)_{i \in \mathcal T}$, which does not involve $s_j$ for
+$j \notin \mathcal T$, and $g_i = 0$ identically for $i \notin \mathcal T$. Writing $Z = \sum_{l \in \mathcal T} e^{s_l}$, the
+quotient rule gives $\partial g_i/\partial s_j = (\delta_{ij} e^{s_i} Z - e^{s_i} e^{s_j})/Z^2 = g_i(\delta_{ij} - g_j)$. For
+$k = 1$, $\mathcal T = \{i\}$ and $g_i(1 - g_i) = 1 \cdot 0 = 0$, so every derivative vanishes: as Shazeer notes, only for $k > 1$
+do "the gate values for the top k experts have nonzero derivatives" [@shazeerOutrageouslyLargeNeural2017, Sec. 2.1]. The
+same computation with all $E$ indices gives $\partial p_i/\partial s_j = p_i(\delta_{ij} - p_j)$, which is nonzero, so Switch's
+gate "permits differentiability of the router" [@fedusSwitchTransformersScaling2021, Sec. 2.1].
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: computes the gradient of a top-1 and a top-2 layer's output with respect to the router
+weights and shows that the first vanishes and the second does not.
+:::
+::::
+:::
+::::
+
+## Top-k gates renormalise the router's probabilities
+
+Shazeer and Kamath write top-$k$ gating as a softmax applied after setting the discarded logits to $-\infty$, while the
+Switch Transformer paper starts from the router probabilities of all experts and keeps the top $k$ of them
+[@shazeerOutrageouslyLargeNeural2017, Sec. 2.1, Eqs. (3), (5); @kamathLargeLanguageModels2024, Sec. 2.6.4.2, Eq. (2.40);
+@fedusSwitchTransformersScaling2021, Sec. 2.1, Eqs. (1)-(2)]. The proposition below shows how these descriptions relate.
+The gates are the router probabilities conditioned on the selected set. It also bounds how much renormalisation can
+inflate a probability, and it records the two invariances and the one degeneracy of the gates that the rest of the
+section uses.
+
+:::: {.statement-box}
+::: {#prp-moe-top-k-gate}
+#### Top-$k$ gates
+
+Let $\mathbf s \in \mathbb R^E$, $p_i = e^{s_i}/\sum_j e^{s_j}$, let $\mathcal T$ be the top-$k$ set and $g$ the gates of
+@def-moe-layer, and let $S_{\mathcal T} = \sum_{j \in \mathcal T} p_j$.
+
+(a) $g_i = p_i / S_{\mathcal T}$ for $i \in \mathcal T$. Equivalently $g = \mathrm{softmax}(\mathrm{KeepTopK}(\mathbf s))$, where
+$\mathrm{KeepTopK}(\mathbf s)_i = s_i$ for $i \in \mathcal T$ and $-\infty$ otherwise, with $e^{-\infty} = 0$.
+
+(b) $k/E \leq S_{\mathcal T} \leq 1$, with $S_{\mathcal T} < 1$ if $k < E$; hence $p_i \leq g_i \leq (E/k)\,p_i$ for $i \in \mathcal T$.
+
+(c) For every $c \in \mathbb R$, the logits $\mathbf s$ and $\mathbf s + c\mathbf 1$ have the same top-$k$ set and the same gates, and
+$g_i / g_j = e^{s_i - s_j}$ for $i, j \in \mathcal T$.
+
+(d) If $k = 1$ and the largest logit is unique, the gates are constant, equal to the indicator of the largest logit, on a
+neighbourhood of $\mathbf s$; in particular their derivative with respect to $\mathbf s$ is zero there.
+:::
+
+::::
+
+*Proof.* (a) Divide the numerator and the denominator of $g_i$ by $\sum_{j=1}^{E} e^{s_j}$: the numerator becomes $p_i$ and the
+denominator $\sum_{j \in \mathcal T} p_j = S_{\mathcal T}$. The softmax of $\mathrm{KeepTopK}(\mathbf s)$ has entries
+$e^{s_i}/\sum_{j \in \mathcal T} e^{s_j}$ for $i \in \mathcal T$, because the other terms are $e^{-\infty} = 0$, and $0$ otherwise,
+which are the gates.
+
+(b) $S_{\mathcal T}$ is part of the sum $\sum_j p_j = 1$ of positive terms, so $S_{\mathcal T} \leq 1$, with strict inequality
+when some index lies outside $\mathcal T$. For the lower bound, the softmax is increasing in each logit, so every $p_i$ with
+$i \in \mathcal T$ is at least every $p_j$ with $j \notin \mathcal T$. Let $a = S_{\mathcal T}/k$ be the mean of $p$ over
+$\mathcal T$; if $k < E$, the mean $b$ of $p$ over the complement satisfies $b \leq a$. Then
+$1 = ka + (E-k)b \leq ka + (E-k)a = Ea$, so $S_{\mathcal T} = ka \geq k/E$; if $k = E$ then $S_{\mathcal T} = 1 = k/E$. Dividing
+$p_i$ by a number in $[k/E, 1]$ gives $p_i \leq g_i \leq (E/k)\,p_i$.
+
+(c) Adding $c$ to every logit multiplies every $e^{s_j}$ by $e^c$, which cancels in the quotients defining $g$; it does not
+change the order of the logits, and the tie rule depends only on that order and on the indices, so $\mathcal T$ is unchanged.
+For $i, j \in \mathcal T$ the common denominator cancels in $g_i/g_j = e^{s_i}/e^{s_j}$.
+
+(d) Let $s_{i^*} > s_j$ for all $j \neq i^*$. These finitely many strict inequalities hold on a neighbourhood $U$ of
+$\mathbf s$, where therefore $\mathcal T = \{i^*\}$, $g_{i^*} = 1$ and $g_j = 0$ for $j \neq i^*$. A function constant on an open
+set has zero derivative there. $\square$
+
+Part (d) is the reason, recalled in @exr-moe-gate-jacobian, why a top-1 layer cannot learn its router through
+renormalised gates, and why Switch keeps $p_i$ rather than $g_i$ [@fedusSwitchTransformersScaling2021, Sec. 2.1]. Part (b)
+shows that renormalisation inflates a selected probability by at most the factor $E/k$, which is attained when the router
+is indifferent.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example checks part (a) on the logits of @exm-moe-two-of-four. Dividing the two selected router probabilities by
+their sum gives back the gates computed there.
+
+::: {#exm-moe-renormalise-four}
+#### Renormalising two of four probabilities
+
+For $\mathbf s = (2, 1, 0, -1)$ the router probabilities are $p = (0.644, 0.237, 0.087, 0.032)$. With $k = 2$,
+$S_{\mathcal T} = 0.644 + 0.237 = 0.881$, and $g_1 = 0.644/0.881 = 0.731$, $g_2 = 0.237/0.881 = 0.269$, as in
+@exm-moe-two-of-four. The gates are the probabilities of experts $1$ and $2$ conditioned on the event that one of them is
+chosen.
+:::
+
+The $-\infty$ form of part (a) is the one Kamath and Shazeer write. Applying it to the same logits shows that it produces
+the same vector, zeros included.
+
+::: {#exm-moe-keep-top-k}
+#### The $-\infty$ form
+
+$\mathrm{KeepTopK}((2, 1, 0, -1)) = (2, 1, -\infty, -\infty)$, and its softmax is $(e^2, e, 0, 0)/(e^2 + e) = (0.731, 0.269, 0, 0)$.
+This is Kamath's $G(\mathbf x) = \mathrm{Softmax}(\mathrm{TopK}(\mathbf x \cdot \mathbf W_g))$
+[@kamathLargeLanguageModels2024, Sec. 2.6.4.2, Eq. (2.40)] and Shazeer's Eq. (3) without noise
+[@shazeerOutrageouslyLargeNeural2017, Sec. 2.1].
+:::
+
+The lower bound of part (b) is attained by an indifferent router. The example shows that the gates are then as far as
+possible from the router probabilities.
+
+::: {#exm-moe-indifferent-router}
+#### An indifferent router
+
+If all logits are equal, $p_i = 1/E$ for every $i$, any $k$-subset has $S_{\mathcal T} = k/E$, and each selected gate is $1/k$,
+which is $(E/k)\,p_i$: the upper bound $g_i \leq (E/k)\,p_i$ is attained. For $E = 8$ and $k = 2$, a router that has no
+preference still gives each selected expert the weight $1/2$, four times its probability $1/8$.
+:::
+
+At the other end, a confident router leaves little probability outside the selected set. The gates then stay close to the
+router probabilities, as the upper bound $S_{\mathcal T} \leq 1$ suggests.
+
+::: {#exm-moe-confident-router}
+#### A confident router
+
+Let $E = 8$, $k = 2$ and $\mathbf s = (3, 2.5, 1, 0.5, 0, 0, -1, -2)$. Then $p_1 = 0.513$, $p_2 = 0.311$, $S_{\mathcal T} = 0.825$,
+and $g_1 = 0.623$, $g_2 = 0.377$. The ratio $g_1/g_2 = 1.65 = e^{0.5}$ depends only on $s_1 - s_2$, as part (c) states.
+:::
+
+Part (c) says that only differences of logits matter. A temperature, which scales the differences, does change the gates,
+and the example measures by how much.
+
+::: {#exm-moe-temperature}
+#### Shifts do not matter, scales do
+
+Adding the same bias to every logit, for instance $\mathbf s + 5\cdot\mathbf 1 = (7, 6, 5, 4)$, leaves $\mathcal T = \{1, 2\}$ and the
+gates $(0.731, 0.269)$ unchanged. Dividing by a temperature $\tau$ gives $g_1 = 1/(1 + e^{-1/\tau})$, which is $0.881$ for
+$\tau = 1/2$ and $0.622$ for $\tau = 2$. A per-expert bias $\mathbf b$ that is not constant changes the differences, and can change
+$\mathcal T$ itself.
+:::
+
+The ratio formula of part (c) determines the gates of two selected experts from one number. The example applies it to the
+pair of @exr-moe-six-logits.
+
+::: {#exm-moe-gate-ratio}
+#### One difference fixes two gates
+
+For $k = 2$ the gates satisfy $g_1 + g_2 = 1$ and $g_1/g_2 = e^{s_1 - s_2}$, so $g_1 = 1/(1 + e^{-(s_1 - s_2)})$, the logistic function
+of the difference. For the logits of @exr-moe-six-logits the difference is $s_2 - s_4 = 0.5$, which gives $0.6225$ and
+$0.3775$ without computing any other probability.
+:::
+
+When $k = E$ part (a) reduces to a tautology. The example records this case, which joins the proposition to the classical
+mixture of experts.
+
+::: {#exm-moe-full-selection}
+#### Selecting every expert
+
+If $k = E$, then $\mathcal T = \{1, \dots, E\}$, $S_{\mathcal T} = 1$ and $g = p$. Both bounds of part (b) become equalities,
+$k/E = 1 = S_{\mathcal T}$ and $g_i = p_i = (E/k)\,p_i$. Dense softmax gating (@exm-moe-dense-gating) is the case where
+renormalisation does nothing.
+:::
+
+Part (d) concerns top-1 routing. Perturbing the leading logit shows the difference between the renormalised gate and the
+router probability that Switch uses.
+
+::: {#exm-moe-top-one-flat}
+#### A flat gate and a moving probability
+
+With $k = 1$ and $\mathbf s = (2, 1, 0, -1)$, raising $s_1$ to $2.1$ leaves the gates at $(1, 0, 0, 0)$, while the router
+probability $p_1$ moves from $0.644$ to $0.666$. A loss that depends on the output through $g$ cannot tell the router to
+become more or less confident; through $p_1$ it can.
+:::
+
+With two experts and $k = 2$ both experts are always used. The gates are then the router probabilities themselves, a
+logistic function of one difference.
+
+::: {#exm-moe-two-of-two}
+#### Two of two experts
+
+For $E = k = 2$, $g = p$ and $g_1 = 1/(1 + e^{-(s_1 - s_2)})$. Shifting both logits by the same amount changes nothing, as part (c)
+says, and the layer is a smooth function of $\mathbf x$: without a discarded expert there is no boundary where the selection
+changes.
+:::
+
+The Mixtral configuration has eight experts and $k = 2$, so part (b) allows a fourfold inflation. A router with a slight
+preference shows how much of it occurs in practice.
+
+::: {#exm-moe-slight-preference}
+#### A slight preference among eight experts
+
+Let $E = 8$, $k = 2$ and $\mathbf s = (0.1, 0, 0, 0, 0, 0, 0, 0)$. Then $p_1 = e^{0.1}/(e^{0.1} + 7) = 0.136$ and
+$p_2 = 1/(e^{0.1} + 7) = 0.123$ (expert $2$ wins the tie among the zeros), and the gates are
+$g_1 = 1/(1 + e^{-0.1}) = 0.525$, $g_2 = 0.475$. Each gate is just under four times its probability, the bound $(E/k)\,p_i$ of
+part (b): $0.525 \leq 0.545$ and $0.475 \leq 0.494$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks part (a) numerically. It reuses the six logits of @exr-moe-six-logits, now going through the
+router probabilities.
+
+::: {#exr-moe-renormalise-six}
+#### Renormalising six probabilities
+
+For $\mathbf s = (0.5, 2.0, -1.0, 1.5, 0.0, -0.5)$ and $k = 2$, compute $p$, $S_{\mathcal T}$ and $p_i/S_{\mathcal T}$ for
+$i \in \mathcal T$, and compare with the gates found in @exr-moe-six-logits.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The exponentials are $e^{0.5} = 1.649$, $e^{2} = 7.389$, $e^{-1} = 0.368$, $e^{1.5} = 4.482$, $e^{0} = 1$ and $e^{-0.5} = 0.607$,
+with sum $15.494$, so $p = (0.106, 0.477, 0.024, 0.289, 0.065, 0.039)$. Then $S_{\mathcal T} = p_2 + p_4 = 0.766$, and
+$p_2/S_{\mathcal T} = 0.6225$, $p_4/S_{\mathcal T} = 0.3775$, the gates of @exr-moe-six-logits. Nearly a quarter of the router's
+probability, $1 - S_{\mathcal T} = 0.234$, sits on the four discarded experts.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: reads the router probabilities and the gates of one token from a six-expert top-2 layer and
+checks that the gates are the renormalised probabilities.
+:::
+::::
+:::
+
+Part (c) has a consequence for what the gates depend on. The second exercise asks to state and prove it.
+
+::: {#exr-moe-gates-differences}
+#### Gates depend on differences within the selected set
+
+Prove that, once $\mathcal T$ is known, the gates depend only on the differences $s_i - s_j$ with $i, j \in \mathcal T$. Which
+information do the discarded logits carry?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Fix $i_0 \in \mathcal T$. By part (c), $g_i = g_{i_0} e^{s_i - s_{i_0}}$ for $i \in \mathcal T$, and summing over $\mathcal T$ gives
+$1 = g_{i_0}\sum_{j \in \mathcal T} e^{s_j - s_{i_0}}$, so $g_i = e^{s_i - s_{i_0}}/\sum_{j \in \mathcal T} e^{s_j - s_{i_0}}$, an
+expression in differences within $\mathcal T$ only. The discarded logits enter only through the selection: they decide which
+experts form $\mathcal T$, by being smaller than the selected ones, and nothing else.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: changes the router logits of the discarded experts of one token without changing the
+selection and checks that the gates do not move.
+:::
+::::
+:::
+
+The lower bound of part (b) is sharp. The third exercise identifies exactly when it is attained.
+
+::: {#exr-moe-equality-case}
+#### When the bound is attained
+
+Let $k < E$. Prove that $S_{\mathcal T} = k/E$ if and only if all logits are equal.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If all logits are equal, $p_i = 1/E$ and $S_{\mathcal T} = k/E$. Conversely, in the proof of (b), $S_{\mathcal T} = k/E$ forces
+$1 = Ea$, hence $b = a$. Since $\min_{i \in \mathcal T} p_i \geq \max_{j \notin \mathcal T} p_j$, the mean $a$ is at least the
+minimum over $\mathcal T$ and $b$ at most the maximum over the complement, so $a \geq \min_{\mathcal T} p \geq \max_{\mathcal T^c} p \geq b = a$.
+All these are equalities, so $p$ is constant on $\mathcal T$ (its mean equals its minimum) and on the complement, with the
+same value. Then $p$ is constant, and since the softmax is injective up to adding a constant, all logits are equal.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: compares the selected probability mass of a layer with a zero router and of a layer with a
+slightly perturbed router against the bound $k/E$.
+:::
+::::
+:::
+
+A temperature interpolates between the two extremes of the examples. The fourth exercise computes both limits.
+
+::: {#exr-moe-temperature-limits}
+#### Temperature limits
+
+Let $s_1 > s_2 > \dots > s_E$ and $k \geq 2$, and let $g(\tau)$ be the gates of $\mathbf s/\tau$. Prove that
+$g(\tau) \to (1, 0, \dots, 0)$ as $\tau \to 0^+$ and that $g_i(\tau) \to 1/k$ for $i \leq k$ as $\tau \to \infty$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Dividing by $\tau > 0$ keeps the order, so $\mathcal T = \{1, \dots, k\}$ for every $\tau$. By part (c),
+$g_i(\tau) = e^{(s_i - s_1)/\tau}/\sum_{j \leq k} e^{(s_j - s_1)/\tau}$. As $\tau \to 0^+$, $(s_j - s_1)/\tau \to -\infty$ for $j \geq 2$,
+so the terms with $j \geq 2$ tend to $0$, $g_1 \to 1$ and $g_i \to 0$ for $2 \leq i \leq k$. As $\tau \to \infty$, every exponent tends
+to $0$, every term to $1$, and $g_i \to 1/k$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: scales the router weights of a small layer by several factors and prints the gates of one
+token.
+:::
+::::
+:::
+
+Renormalisation is a projection in the sense of information theory. The fifth exercise proves it and computes the
+divergence between gates and probabilities.
+
+::: {#exr-moe-kl-projection}
+#### Gates as an information projection
+
+Among probability vectors $q$ supported in $\mathcal T$, prove that $\mathrm{KL}(q \,\Vert\, p) = \sum_i q_i \ln(q_i/p_i)$ is
+minimised by $q = g$, with minimum $-\ln S_{\mathcal T}$. Deduce $\mathrm{KL}(g \,\Vert\, p) \leq \ln(E/k)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For $q$ supported in $\mathcal T$, write $p_i = S_{\mathcal T}\, g_i$ on $\mathcal T$ by part (a). Then
+$\mathrm{KL}(q\Vert p) = \sum_{i \in \mathcal T} q_i \ln\frac{q_i}{S_{\mathcal T} g_i} = \mathrm{KL}(q \Vert g) - \ln S_{\mathcal T}$,
+since $\sum_{i \in \mathcal T} q_i = 1$. The divergence $\mathrm{KL}(q\Vert g)$ is non-negative and zero exactly when $q = g$, so the
+minimum is $-\ln S_{\mathcal T}$, attained at $g$. By part (b), $S_{\mathcal T} \geq k/E$, so
+$\mathrm{KL}(g \Vert p) = -\ln S_{\mathcal T} \leq \ln(E/k)$; for Mixtral's $E = 8$, $k = 2$ the bound is $\ln 4 = 1.386$ nats.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: computes the divergence between the gates and the router probabilities for every token of a
+batch and compares it with $-\ln S_{\mathcal T}$.
+:::
+::::
+:::
+
+The gates receive gradients through the output of the layer. The sixth exercise computes the derivative of the output with
+respect to a selected logit and interprets its sign.
+
+::: {#exr-moe-output-gradient}
+#### How the output moves with a logit
+
+On an open set where $\mathcal T$ is constant, prove that
+$\partial\, \mathrm{MoE}(\mathbf x)/\partial s_j = g_j\big(\mathrm{FFN}_j(\mathbf x) - \mathrm{MoE}(\mathbf x)\big)$ for $j \in \mathcal T$,
+the experts' outputs being held fixed.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By @exr-moe-gate-jacobian, $\partial g_i/\partial s_j = g_i(\delta_{ij} - g_j)$ for $i, j \in \mathcal T$. Hence
+$\partial\,\mathrm{MoE}/\partial s_j = \sum_{i \in \mathcal T} g_i(\delta_{ij} - g_j)\,\mathrm{FFN}_i = g_j\,\mathrm{FFN}_j - g_j\sum_{i \in \mathcal T} g_i\,\mathrm{FFN}_i
+= g_j(\mathrm{FFN}_j - \mathrm{MoE})$. Raising $s_j$ moves the output toward expert $j$'s output, in proportion to $g_j$; if the
+loss prefers $\mathrm{FFN}_j(\mathbf x)$ to the current mixture, gradient descent raises $s_j$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: compares the automatic derivative of a small top-2 layer's output with respect to a selected
+logit with the formula.
+:::
+::::
+:::
+
+The $-\infty$ convention can be replaced by a limit of ordinary softmaxes. The seventh exercise proves this and shows that
+the gates themselves are never a softmax.
+
+::: {#exr-moe-softmax-limit}
+#### Gates as a limit of softmaxes
+
+Let $k < E$. Prove that no $\mathbf u \in \mathbb R^E$ has $\mathrm{softmax}(\mathbf u) = g$, but that
+$\mathrm{softmax}(\mathbf s + M\mathbf 1_{\mathcal T}) \to g$ as $M \to \infty$, where $\mathbf 1_{\mathcal T}$ is the indicator vector
+of $\mathcal T$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+A softmax of finite logits has positive entries, while $g$ has $E - k \geq 1$ zero entries, so it is not a softmax. For
+$M > 0$, $\mathrm{softmax}(\mathbf s + M\mathbf 1_{\mathcal T})_i = e^{s_i + M[i \in \mathcal T]}/\big(e^M\sum_{j \in \mathcal T} e^{s_j} + \sum_{j \notin \mathcal T} e^{s_j}\big)$.
+Divide numerator and denominator by $e^M$: for $i \in \mathcal T$ the limit is $e^{s_i}/\sum_{j \in \mathcal T} e^{s_j} = g_i$, and for
+$i \notin \mathcal T$ the numerator $e^{s_i - M}$ tends to $0$ while the denominator tends to $\sum_{j \in \mathcal T} e^{s_j} > 0$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: adds a growing constant to the selected logits of one token and prints how the softmax
+approaches the gates the layer reports.
+:::
+::::
+:::
+
+The tie rule fixes which experts are evaluated but, as @exm-moe-ties suggested, not the gate values. The eighth exercise
+proves this in general.
+
+::: {#exr-moe-tie-rule}
+#### What the tie rule changes
+
+Prove that any rule for breaking ties among logits gives the same multiset of nonzero gate values, and that it can change
+$\mathcal T$ only when the $k$-th and $(k+1)$-th largest logits are equal.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Sort the logits as $s_{(1)} \geq \dots \geq s_{(E)}$; these values do not depend on how ties are broken. Any admissible
+$\mathcal T$ consists of indices whose logits are $s_{(1)}, \dots, s_{(k)}$, so the nonzero gates are
+$e^{s_{(r)}}/\sum_{r' \leq k} e^{s_{(r')}}$, $r = 1, \dots, k$, whatever the rule. If $s_{(k)} > s_{(k+1)}$, the set of indices with
+logit at least $s_{(k)}$ has exactly $k$ elements and is the only admissible $\mathcal T$. If $s_{(k)} = s_{(k+1)}$, two rules can
+pick different indices among those with logit $s_{(k)}$, as with $(1, 1, 1, 0)$ in @exm-moe-ties.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: sets a router so that a token has tied logits and reads which experts and gates the layer
+reports.
+:::
+::::
+:::
+
+Renormalisation moves the probability of the discarded experts onto the selected ones. The ninth exercise measures this
+move in total variation and bounds it.
+
+::: {#exr-moe-total-variation}
+#### How far the gates are from the probabilities
+
+Prove that $\frac12\sum_{i=1}^{E} |g_i - p_i| = 1 - S_{\mathcal T} \leq 1 - k/E$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+On $\mathcal T$, $g_i - p_i = p_i(1/S_{\mathcal T} - 1) \geq 0$, and these sum to $S_{\mathcal T}(1/S_{\mathcal T} - 1) = 1 - S_{\mathcal T}$.
+Off $\mathcal T$, $|g_i - p_i| = p_i$, and these sum to $1 - S_{\mathcal T}$. Half the total is $1 - S_{\mathcal T}$, and part (b)
+gives $1 - S_{\mathcal T} \leq 1 - k/E$. For the confident router of @exm-moe-confident-router the distance is $0.175$; for an
+indifferent router with $E = 8$, $k = 2$ it is the maximum, $0.75$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: computes the total-variation distance between gates and router probabilities over a batch
+and prints its mean and maximum.
+:::
+::::
+:::
+
+The last exercise looks at the gates as a function of the logits near a change of selection. It separates what jumps, the
+assignment of weights to experts, from what does not, the weights themselves.
+
+::: {#exr-moe-sorted-gates}
+#### Gate values are continuous, gate vectors are not
+
+Prove that the vector of sorted nonzero gate values is a continuous function of $\mathbf s$, but that $g$ itself is not
+continuous at $\mathbf s = (2, 1, 1)$ for $E = 3$, $k = 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The $r$-th largest logit is $s_{(r)} = \max_{|A| = r}\min_{i \in A} s_i$: the set of the $r$ largest has minimum $s_{(r)}$, and any
+$r$-subset contains an index of rank at least $r$, so its minimum is at most $s_{(r)}$. Maxima and minima of finitely many
+continuous functions are continuous, so each $s_{(r)}$ is, and so are the sorted gate values
+$e^{s_{(r)}}/\sum_{r' \leq k} e^{s_{(r')}}$ of @exr-moe-tie-rule. Now let $\mathbf s(t) = (2, 1, 1 + t)$. For $t \leq 0$,
+$\mathcal T = \{1, 2\}$ and $g = (0.731, 0.269, 0)$; for $t > 0$, $\mathcal T = \{1, 3\}$ and
+$g \to (0.731, 0, 0.269)$ as $t \to 0^+$. The second and third entries jump at $t = 0$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: moves one router logit of a three-expert top-2 layer across a tie and prints the gate vector
+and the sorted gate values on both sides.
+:::
+::::
+:::
+::::
+
+## Total and active parameters
+
+The name "Mixtral 8x7B" suggests eight models of seven billion parameters, but Sanseviero and his coauthors point out
+that the model has $47$ billion parameters in all and uses about $12$ billion for each token
+[@sansevieroHandsOnGenerativeAI2025, Ch. 10, p. 355]. Two facts explain both numbers: only the feed-forward sublayers are
+replicated, and only $k$ of the $E$ copies run for a given token. The proposition below makes this an exact count for a
+decoder-only transformer whose feed-forward sublayers are all MoE layers. It separates the parameters the model stores
+from those a token reads, which set its memory footprint and its computation respectively.
+
+:::: {.statement-box}
+::: {#prp-moe-parameter-count}
+#### Total and active parameters
+
+Consider a decoder-only transformer with $D$ blocks in which every feed-forward sublayer is an MoE layer
+(@def-moe-layer) with $E$ experts of $N_{\text{e}}$ parameters each and a router $\mathbf W_{\mathrm r} \in \mathbb R^{E \times d}$. Let
+$A$ be the number of parameters of a block outside its MoE layer (attention and norms) and $N_0$ the number outside the
+blocks (embeddings, final norm, output projection if it is not tied). The **active parameters** of a token are those its
+forward computation uses. Then the total number of parameters and the number of active parameters per token are
+$$
+N_{\text{total}} = N_0 + D\,(A + dE + E N_{\text{e}}), \qquad N_{\text{active}} = N_0 + D\,(A + dE + k N_{\text{e}}),
+$$
+so that $N_{\text{total}} - N_{\text{active}} = D\,(E - k)\,N_{\text{e}}$ and $N_{\text{active}} \geq (k/E)\,N_{\text{total}}$. An expert
+of the two-matrix form $\mathbf W_2\,\phi(\mathbf W_1\mathbf x)$ without biases has $N_{\text{e}} = 2\,d\,d_{\text{ff}}$, and a SwiGLU
+expert $\mathbf W_2\big(\mathrm{SiLU}(\mathbf W_1\mathbf x) \odot \mathbf W_3\mathbf x\big)$ has $N_{\text{e}} = 3\,d\,d_{\text{ff}}$.
+:::
+
+::::
+
+*Proof.* By @def-moe-layer an MoE layer consists of the router, with $Ed$ entries, and $E$ experts of $N_{\text{e}}$ parameters,
+so a block has $A + dE + EN_{\text{e}}$ parameters and the model $N_0 + D(A + dE + EN_{\text{e}})$. For one token, every
+parameter outside the MoE layers is used, since attention, norms and embeddings act on every position. In each MoE layer
+the router is used to compute the logits, and by @exr-moe-sparsity the output depends on, and is computed from, the $k$
+experts of $\mathcal T(\mathbf x)$ only, that is $kN_{\text{e}}$ parameters. Summing over the $D$ blocks gives $N_{\text{active}}$,
+and the difference is $D(E - k)N_{\text{e}}$. For the ratio,
+$N_{\text{active}} - (k/E)N_{\text{total}} = (1 - k/E)\big(N_0 + D(A + dE)\big) \geq 0$, because the expert terms cancel:
+$DkN_{\text{e}} - (k/E)DEN_{\text{e}} = 0$. Finally, $\mathbf W_1 \in \mathbb R^{d_{\text{ff}} \times d}$ and
+$\mathbf W_2 \in \mathbb R^{d \times d_{\text{ff}}}$ have $d\,d_{\text{ff}}$ entries each, and SwiGLU adds
+$\mathbf W_3 \in \mathbb R^{d_{\text{ff}} \times d}$. $\square$
+
+The active count is a per-token quantity. A batch of many tokens uses different experts for different tokens and, as the
+last example shows, usually reads every expert; this is why a mixture of experts saves computation but not memory
+[@kamathLargeLanguageModels2024, Sec. 2.6.4.4; @sansevieroHandsOnGenerativeAI2025, Ch. 10, p. 355].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+Shazeer's experts are the two-matrix kind with ReLU, and their count is given in his appendix. They give the simplest
+instance of the formula for one layer.
+
+::: {#exm-moe-count-shazeer}
+#### One of Shazeer's layers
+
+With $d = 512$ and a hidden layer of $1024$ units, $N_{\text{e}} = 2 \cdot 512 \cdot 1024 = 1\,048\,576$
+[@shazeerOutrageouslyLargeNeural2017, App. C.1]. With $E = 256$ and $k = 4$ the layer stores
+$256N_{\text{e}} = 268\,435\,456$ expert parameters and a router of $512 \cdot 256 = 131\,072$ entries, while a token uses
+$4N_{\text{e}} = 4\,194\,304$ expert parameters and the router: about $1.6\%$ of the layer.
+:::
+
+The type of expert matters for the count. At widths of the order used by multi-billion-parameter models the difference
+between the two forms is large.
+
+::: {#exm-moe-count-swiglu}
+#### Two-matrix and SwiGLU experts
+
+With $d = 4096$ and $d_{\text{ff}} = 14\,336$, a two-matrix expert has $2 \cdot 4096 \cdot 14\,336 = 117\,440\,512$ parameters and a
+SwiGLU expert $3 \cdot 4096 \cdot 14\,336 = 176\,160\,768$. The router of an eight-expert layer has only $4096 \cdot 8 = 32\,768$
+entries, five thousand times fewer than one expert, so in the count it is negligible.
+:::
+
+A dense model is the case $E = k = 1$ without a router. Counting a small real model this way checks the bookkeeping of $N_0$
+and $A$ before experts are added.
+
+::: {#exm-moe-count-smollm2}
+#### A dense model: SmolLM2-135M
+
+SmolLM2-135M has $d = 576$, $d_{\text{ff}} = 1536$, $D = 30$, $h = 9$ query heads and $h_{\text{kv}} = 3$ key-value heads of
+dimension $d_k = 64$, a SwiGLU feed-forward, RMSNorm, $V = 49\,152$ and tied embeddings (its configuration file). Per block,
+attention has $2 \cdot 576^2 + 2 \cdot 576 \cdot 192 = 884\,736$ parameters, the two norms $1152$, and the feed-forward
+$3 \cdot 576 \cdot 1536 = 2\,654\,208$. With $N_0 = 49\,152 \cdot 576 + 576 = 28\,312\,128$, the total is
+$28\,312\,128 + 30 \cdot 3\,540\,096 = 134\,515\,008$, the $135$ million of the name. The model is dense: every token uses all of
+them.
+:::
+
+Replacing that feed-forward by eight experts gives a hypothetical MoE model with the same attention and the same widths. The
+proposition counts it directly.
+
+::: {#exm-moe-count-smollm2-moe}
+#### The same widths with eight experts
+
+Keep the SmolLM2-135M configuration, but make every feed-forward sublayer an MoE layer with $E = 8$ SwiGLU experts of that
+shape and $k = 2$. Then $A = 885\,888$, $dE = 4608$ and $N_{\text{e}} = 2\,654\,208$, so
+$N_{\text{total}} = 28\,312\,128 + 30\,(885\,888 + 4608 + 8 \cdot 2\,654\,208) = 692\,036\,928$ and
+$N_{\text{active}} = 28\,312\,128 + 30\,(885\,888 + 4608 + 2 \cdot 2\,654\,208) = 214\,279\,488$. The model stores five times the
+dense model's parameters and uses $1.6$ times as many per token; the ratio $0.31$ is above $k/E = 0.25$ because of the shared
+parts.
+:::
+
+Kamath gives the total and active counts of the larger Mixtral. The two numbers determine the size of one expert stack and
+of the shared parts, by the difference formula of the proposition.
+
+::: {#exm-moe-count-mixtral-8x22b}
+#### Recovering the parts of Mixtral 8x22B
+
+Mixtral 8x22B "leverages up to 141B parameters while utilizing approximately 39B during inference"
+[@kamathLargeLanguageModels2024, Sec. 2.6.4.5], with $E = 8$ and $k = 2$ as in Mixtral 8x7B. The difference formula gives
+$DN_{\text{e}} = (141 - 39)/6 = 17$ billion for one expert across all layers, and the shared part
+$N_0 + D(A + dE) = 39 - 2 \cdot 17 = 5$ billion. Eight models of $22$ billion would have $176$ billion parameters; sharing the
+$5$ billion explains the difference, $176 - 141 = 35 = 7 \cdot 5$.
+:::
+
+Sanseviero's numbers for Mixtral 8x7B illustrate the same point with the smaller model. The example reads them through the
+proposition.
+
+::: {#exm-moe-count-mixtral-8x7b}
+#### Why 8x7B is not 56B
+
+Sanseviero and coauthors explain that Mixtral 8x7B "comprises 47 billion parameters because of shared components", and that
+for a token "the number of activated parameters is much lower (12 billion for Mixtral)"
+[@sansevieroHandsOnGenerativeAI2025, Ch. 10, p. 355]. In the proposition, "$7$B" is the size of the shared parts plus one
+expert stack, $N_0 + D(A + dE) + DN_{\text{e}}$; multiplying it by eight counts the shared parts eight times.
+An exercise below shows how little the rounded numbers say about the split between shared and expert parameters.
+:::
+
+Memory is set by the total count, computation by the active count. Sanseviero and Kamath both stress the first; the example
+puts numbers on it.
+
+::: {#exm-moe-count-memory}
+#### Memory follows the total
+
+In 16-bit floating point a parameter takes two bytes, so holding Mixtral 8x7B's $47$ billion parameters needs about $94$ GB,
+although a token uses $12$ billion. "All experts must be loaded into memory, even though only one or two may be actively used
+at any given time" [@kamathLargeLanguageModels2024, Sec. 2.6.4.4]; this "makes MoEs less interesting for local inference"
+but "compelling for production setups" with many simultaneous requests [@sansevieroHandsOnGenerativeAI2025, Ch. 10,
+p. 355].
+:::
+
+Computation follows the active count because a matrix-vector product costs one multiply-add per matrix entry. The example
+converts the active count of @exm-moe-count-smollm2-moe into floating-point operations.
+
+::: {#exm-moe-count-flops}
+#### Computation follows the active count
+
+A product of an $a \times b$ matrix with a vector costs $ab$ multiply-adds, $2ab$ floating-point operations. In the model of
+@exm-moe-count-smollm2-moe a token's matrices in the blocks have $30\,(884\,736 + 4608 + 2 \cdot 2\,654\,208) = 185\,932\,800$
+entries, so they cost $3.7 \times 10^8$ operations; the tied output projection adds
+$2 \cdot 49\,152 \cdot 576 = 5.7 \times 10^7$. The attention scores, which grow with the context length, come on top. A dense model
+storing $692$ million parameters would cost about $3.2$ times as much per token.
+:::
+
+The Switch Transformer does not replace every feed-forward sublayer: its models place experts "at every other feed-forward
+layer" [@fedusSwitchTransformersScaling2021, Table 1]. The count then mixes dense and MoE blocks.
+
+::: {#exm-moe-count-every-other}
+#### Experts in every other block
+
+Take the SmolLM2-135M widths with $15$ MoE blocks of $E = 8$ experts, $k = 1$, and $15$ dense blocks. The total is
+$28\,312\,128 + 30 \cdot 885\,888 + 15\,(8 \cdot 2\,654\,208 + 4608) + 15 \cdot 2\,654\,208 = 413\,275\,968$ and the active count
+$134\,584\,128$, which exceeds the dense model's $134\,515\,008$ only by the routers' $69\,120$ entries. With $k = 1$ and experts of
+the dense shape, a Switch-style model costs a dense model's computation per token.
+:::
+
+Different tokens visit different experts, so a batch uses more than one token's active parameters. Under uniform random
+routing the expected number of experts a batch touches can be computed, and it is nearly all of them.
+
+::: {#exm-moe-count-batch-union}
+#### A batch reads every expert
+
+If each of $m$ tokens selects a uniformly random $k$-subset independently, an expert is missed by one token with probability
+$1 - k/E$ (@exr-moe-shrinking-batch) and by all $m$ with probability $(1 - k/E)^m$. For $E = 8$, $k = 2$ and $m = 64$ this is
+$0.75^{64} = 1.0 \times 10^{-8}$: the batch reads every expert's weights, the whole $N_{\text{total}}$. The per-token saving is
+a saving of arithmetic, while the weights read from memory per batch are those of a dense model of the same total size.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise is a direct application of the formulas. It changes only $k$ in the model of
+@exm-moe-count-smollm2-moe.
+
+::: {#exr-moe-count-top-one}
+#### The same model with one expert per token
+
+With the configuration of @exm-moe-count-smollm2-moe but $k = 1$, compute $N_{\text{total}}$, $N_{\text{active}}$ and their ratio.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$N_{\text{total}}$ does not involve $k$, so it is still $692\,036\,928$. The active count is
+$28\,312\,128 + 30\,(885\,888 + 4608 + 2\,654\,208) = 134\,653\,248$, which is the dense model's $134\,515\,008$ plus the routers'
+$30 \cdot 4608 = 138\,240$. The ratio is $0.195$, above $k/E = 0.125$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #22: builds the eight-expert top-1 model from a configuration and prints its total and active
+parameter counts.
+:::
+::::
+:::
+
+The ratio $N_{\text{active}}/N_{\text{total}}$ measures how sparse a model is. The second exercise studies it as the number of
+experts grows.
+
+::: {#exr-moe-count-limit}
+#### Adding experts
+
+With $k$, $N_0$, $A$ and $N_{\text{e}}$ fixed, prove that $N_{\text{active}}$ grows with $E$ only through the router, and that
+$N_{\text{active}}/N_{\text{total}} \to d/(d + N_{\text{e}})$ as $E \to \infty$. Without the router term the ratio would tend to
+$0$ like $1/E$; evaluate the limit for the experts of @exm-moe-count-smollm2-moe.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$N_{\text{active}} = N_0 + D(A + kN_{\text{e}}) + DdE$ depends on $E$ only through $DdE$. Dividing numerator and denominator by
+$E$,
+$$
+\frac{N_{\text{active}}}{N_{\text{total}}} = \frac{(N_0 + DA + DkN_{\text{e}})/E + Dd}{(N_0 + DA)/E + D(d + N_{\text{e}})} \longrightarrow \frac{d}{d + N_{\text{e}}} .
+$$
+If the router is left out of both counts, the same computation gives
+$E \cdot N_{\text{active}}/N_{\text{total}} \to (N_0 + DA + DkN_{\text{e}})/(DN_{\text{e}})$, so the ratio decays like $1/E$. For
+$d = 576$ and $N_{\text{e}} = 2\,654\,208$ the limit is $2.2 \times 10^{-4}$: the router's share is negligible, and for
+$E$ well below $N_{\text{e}}/d \approx 4600$ the ratio behaves like a constant times $1/E$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #22: builds models with 8, 32 and 128 experts from one configuration and prints their active and
+total counts.
+:::
+::::
+:::
+
+Kamath's two numbers determine more than the shared part. The third exercise asks what fraction of Mixtral 8x22B's
+parameters sit in experts.
+
+::: {#exr-moe-count-expert-fraction}
+#### The share of the experts
+
+Using @exm-moe-count-mixtral-8x22b, find the fraction of Mixtral 8x22B's parameters that belong to experts, and the
+fraction of a token's active parameters that do.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The experts hold $8 \cdot 17 = 136$ of the $141$ billion parameters, $96.5\%$. A token uses two expert stacks, $34$ of its $39$
+billion active parameters, $87\%$. Almost all the parameters of such a model are in the experts, and even a token's computation
+is dominated by them.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reads the parameter summary of an MoE model and prints the share of expert parameters in its
+total and active counts.
+:::
+::::
+:::
+
+Published counts are rounded, and the split between experts and shared parts is a difference of them. The fourth exercise
+shows how badly a difference can amplify rounding.
+
+::: {#exr-moe-rounding}
+#### Rounded counts do not determine the split
+
+Show that $N_{\text{s}} = N_0 + D(A + dE) = (E N_{\text{active}} - k N_{\text{total}})/(E - k)$. With Sanseviero's rounded figures for
+Mixtral 8x7B, $47$ and $12$ billion, each possibly off by up to $0.5$ billion, which values can $N_{\text{s}}$ take?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+From $N_{\text{total}} = N_{\text{s}} + EX$ and $N_{\text{active}} = N_{\text{s}} + kX$, with $X = DN_{\text{e}}$, eliminate $X$: multiply
+the second by $E$, the first by $k$ and subtract, $EN_{\text{active}} - kN_{\text{total}} = (E - k)N_{\text{s}}$. With $47$ and $12$,
+$N_{\text{s}} = (96 - 94)/6 = 0.33$ billion. Errors $\Delta_a$ and $\Delta_t$ of at most $0.5$ change it by
+$(8\Delta_a - 2\Delta_t)/6$, at most $(8 + 2) \cdot 0.5/6 = 0.83$ billion: $N_{\text{s}}$ can be anywhere in $[-0.5, 1.17]$ billion,
+and the negative values are impossible. The rounded figures fix the size of an expert stack, $X = 35/6 \approx 5.8$ billion,
+within $0.17$ billion, but say almost nothing about the shared parts.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reads the exact total and active counts of an MoE model's parameter summary and computes its
+shared part both from them and from their rounded values.
+:::
+::::
+:::
+
+Splitting experts into smaller ones is a design that Sanseviero mentions with DeepSeekMoE, "segmenting experts into smaller
+ones" [@sansevieroHandsOnGenerativeAI2025, Ch. 10, p. 356]. The fifth exercise counts what changes and what does not.
+
+::: {#exr-moe-fine-grained}
+#### Finer experts
+
+Replace each two-matrix expert of hidden width $d_{\text{ff}}$ by $q$ experts of width $d_{\text{ff}}/q$, so there are $qE$ experts,
+and route each token to $qk$ of them. Show that $N_{\text{total}}$ and $N_{\text{active}}$ change only through the router, and
+compare the number of possible selected sets for $E = 8$, $k = 2$, $q = 4$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A finer expert has $N_{\text{e}}/q$ parameters, so the experts of a layer hold $qE \cdot N_{\text{e}}/q = EN_{\text{e}}$ and a token
+uses $qk \cdot N_{\text{e}}/q = kN_{\text{e}}$, as before. The router grows from $dE$ to $dqE$ entries. The number of selected sets
+grows from $\binom{8}{2} = 28$ to $\binom{32}{8} = 10\,518\,300$, so the same budget allows far more combinations of experts per
+token.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #22: builds an eight-expert top-2 model and its four-times finer version from configurations and
+prints both parameter summaries.
+:::
+::::
+:::
+
+Some MoE layers add experts that every token uses. The sixth exercise extends the count to these shared experts, another idea
+Sanseviero attributes to DeepSeekMoE.
+
+::: {#exr-moe-shared-expert}
+#### Shared experts
+
+Each MoE layer gets $E_{\text{s}}$ shared experts, always used, in addition to $E$ routed experts of which $k$ are selected; all
+experts have $N_{\text{e}}$ parameters and the router has $dE$ entries. Give $N_{\text{total}}$ and $N_{\text{active}}$, and the
+counts for the widths of @exm-moe-count-smollm2-moe with $E_{\text{s}} = 1$, $E = 8$, $k = 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+A shared expert behaves like a part of the block outside the routed layer, so it is added to both counts:
+$N_{\text{total}} = N_0 + D(A + dE + (E_{\text{s}} + E)N_{\text{e}})$ and $N_{\text{active}} = N_0 + D(A + dE + (E_{\text{s}} + k)N_{\text{e}})$.
+For the example, $N_{\text{total}} = 28\,312\,128 + 30\,(885\,888 + 4608 + 9 \cdot 2\,654\,208) = 771\,663\,168$ and
+$N_{\text{active}} = 28\,312\,128 + 30\,(885\,888 + 4608 + 2 \cdot 2\,654\,208) = 214\,279\,488$, the same active count as top-2
+routing over eight experts.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #22: builds a model with one shared and eight routed experts per layer from a configuration and
+prints its parameter summary.
+:::
+::::
+:::
+
+A memory budget limits the total count. The seventh exercise finds the largest number of experts that fits a budget.
+
+::: {#exr-moe-count-budget}
+#### Experts within a budget
+
+For the widths of @exm-moe-count-smollm2-moe with $k = 2$, find the largest $E$ with $N_{\text{total}} \leq 10^9$, and the active
+count of that model.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$N_{\text{total}} = 28\,312\,128 + 30 \cdot 885\,888 + 30E\,(2\,654\,208 + 576) = 54\,888\,768 + 79\,643\,520\,E$. The condition
+$N_{\text{total}} \leq 10^9$ gives $E \leq 11.87$, so $E = 11$, with $N_{\text{total}} = 930\,967\,488$ ($E = 12$ gives
+$1\,010\,611\,008$). The active count is $28\,312\,128 + 30\,(885\,888 + 6336 + 5\,308\,416) = 214\,331\,328$, barely more than for
+$E = 8$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #22: builds the model with eleven and twelve experts from configurations and prints their
+parameter summaries.
+:::
+::::
+:::
+
+A fair comparison between a dense model and an MoE model fixes either the total or the active count. The eighth exercise
+finds the dense model with the same active count.
+
+::: {#exr-moe-active-matched}
+#### The dense model with the same computation
+
+Find the feed-forward width $d_{\text{ff}}'$ of a dense SwiGLU model with the attention and widths of SmolLM2-135M whose
+parameter count equals the active count of @exm-moe-count-smollm2-moe, and compare the total counts of the two models.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Equality per block requires $3 \cdot 576\,d_{\text{ff}}' = 2 \cdot 3 \cdot 576 \cdot 1536 + 576 \cdot 8$, that is
+$d_{\text{ff}}' = 3072 + 8/3$. With $d_{\text{ff}}' = 3072$ the dense model has $28\,312\,128 + 30\,(885\,888 + 5\,308\,416) = 214\,141\,248$
+parameters, the MoE model's active count minus the routers. For the same computation per token, the MoE model stores
+$692$ million parameters against $214$ million. Sanseviero's claim that MoEs "will get you further along the training curve"
+for fixed training compute is a claim about this comparison [@sansevieroHandsOnGenerativeAI2025, Ch. 10, p. 354].
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #22: builds the dense model of width 3072 and the eight-expert model from configurations and
+prints their parameter and floating-point-operation summaries.
+:::
+::::
+:::
+
+The ninth exercise turns Kamath's counts into a statement about computation. It uses the cost of a matrix-vector product
+from @exm-moe-count-flops.
+
+::: {#exr-moe-count-flops-ratio}
+#### Computation of Mixtral 8x22B
+
+Neglecting the attention scores and the parameters that are not matrix entries, estimate the floating-point operations
+per token of Mixtral 8x22B's forward pass, and of a dense model with its $141$ billion parameters.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each active matrix entry costs one multiply-add, two operations, so a token costs about $2 \cdot 39 \times 10^9 = 7.8 \times 10^{10}$
+operations, against $2 \cdot 141 \times 10^9 = 2.8 \times 10^{11}$ for the dense model, $3.6$ times more. Kamath's figures thus mean
+that the model computes like a $39$-billion-parameter dense model while storing $141$ billion parameters
+[@kamathLargeLanguageModels2024, Sec. 2.6.4.5].
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the floating-point-operation summary of an MoE model and of a dense model of the same total
+size.
+:::
+::::
+:::
+
+The last exercise computes how many experts a batch touches. It refines @exm-moe-count-batch-union from the event "all
+experts used" to the expected number, which matters for small batches.
+
+::: {#exr-moe-count-touched}
+#### Experts touched by a small batch
+
+Under uniform random top-$k$ routing of $m$ tokens, prove that the expected number of distinct experts used in a layer is
+$E\big(1 - (1 - k/E)^m\big)$, and evaluate it for $E = 64$, $k = 2$ and $m = 1$ and $m = 8$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $Y_i$ be the indicator that expert $i$ is used by at least one token. Tokens are independent and each misses expert $i$
+with probability $1 - k/E$ (@exr-moe-shrinking-batch), so $\Pr(Y_i = 1) = 1 - (1 - k/E)^m$. By linearity of expectation the
+number of used experts, $\sum_i Y_i$, has mean $E(1 - (1 - k/E)^m)$. For $m = 1$ this is $64 \cdot 2/64 = 2 = k$, and for
+$m = 8$ it is $64\,(1 - (31/32)^8) = 14.4$. A decoding step for eight sequences thus reads about seven times the expert weights
+of one token's step.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: routes batches of 1 and 8 random tokens through a 64-expert top-2 layer many times and prints
+the mean number of distinct experts used.
+:::
+::::
+:::
+::::
+
+## The load-balancing loss
+
+A router trained only on the language-modelling loss tends to collapse: "the gating network tends to converge to a state
+where it always produces large weights for the same few experts", and the imbalance "is self-reinforcing, as the favored
+experts are trained more rapidly" [@shazeerOutrageouslyLargeNeural2017, Sec. 4]. Shazeer added two auxiliary losses, one on
+the importance and one on the load of each expert [@shazeerOutrageouslyLargeNeural2017, Sec. 4 and App. A]. The Switch
+Transformer replaced them by a single one, the scaled dot product of the fraction of tokens each expert receives and the
+fraction of router probability it gets [@fedusSwitchTransformersScaling2021, Sec. 2.2, Eqs. (4)-(6)]. Sanseviero describes
+its effect as a loss that ensures "the token generation load is distributed evenly between experts"
+[@sansevieroHandsOnGenerativeAI2025, Ch. 10, pp. 355-356].
+
+Fedus and coauthors say that the loss "encourages uniform routing since it is minimized under a uniform distribution". The
+theorem below makes precise what is true: the loss equals one under uniform routing, it lies between explicit bounds, it is
+at least one with equality only for balanced loads when the router is confident, and its gradient lowers the logits of
+overloaded experts. An example after it shows that the loss can nevertheless fall below one for an unconfident
+router, so "minimised" holds only in the senses of parts (b)-(d).
+
+:::: {.statement-box}
+::: {#thm-moe-load-balancing}
+#### The Switch load-balancing loss
+
+A batch of $m$ tokens $\mathbf x_1, \dots, \mathbf x_m$ is routed to $E$ experts by top-1 routing: token $\mathbf x_t$ has router
+probabilities $p(\mathbf x_t)$, a probability vector, and is dispatched to $i(\mathbf x_t) = \arg\max_i p_i(\mathbf x_t)$ (ties to the
+smaller index). Let
+$$
+f_i = \frac1m\,\#\{t : i(\mathbf x_t) = i\}, \qquad P_i = \frac1m\sum_{t=1}^{m} p_i(\mathbf x_t), \qquad
+\mathcal L_{\text{aux}} = E\sum_{i=1}^{E} f_i P_i .
+$$ {#eq-moe-aux-loss}
+
+(a) $\sum_i f_i^2 \leq \mathcal L_{\text{aux}} \leq E\max_i f_i$; in particular $1/E \leq \mathcal L_{\text{aux}} \leq E$.
+
+(b) If $f$ is uniform or $P$ is uniform, then $\mathcal L_{\text{aux}} = 1$.
+
+(c) If every $p(\mathbf x_t)$ is a standard basis vector (a confident router), then $P = f$ and
+$\mathcal L_{\text{aux}} = E\sum_i f_i^2 \geq 1$, with equality if and only if $f$ is uniform, and $\mathcal L_{\text{aux}} = E$ if and only
+if all tokens go to one expert.
+
+(d) If $p(\mathbf x_t) = \mathrm{softmax}(\mathbf s(\mathbf x_t))$ and $f$ is held fixed, then
+$$
+\frac{\partial \mathcal L_{\text{aux}}}{\partial s_j(\mathbf x_t)} = \frac{E}{m}\,p_j(\mathbf x_t)\big(f_j - \bar f(\mathbf x_t)\big), \qquad
+\bar f(\mathbf x_t) = \sum_{i=1}^{E} p_i(\mathbf x_t)\, f_i .
+$$
+:::
+
+::::
+
+*Proof.* (a) A token dispatched to $i$ has $p_i(\mathbf x_t) = \max_j p_j(\mathbf x_t) \geq 1/E$, because the maximum of $E$ numbers
+summing to one is at least their mean. Keeping only those tokens in the sum defining $P_i$,
+$mP_i \geq \sum_{t:\, i(\mathbf x_t) = i} p_i(\mathbf x_t) \geq mf_i/E$, so $P_i \geq f_i/E$ and
+$\mathcal L_{\text{aux}} \geq E\sum_i f_i \cdot f_i/E = \sum_i f_i^2$. By the Cauchy-Schwarz inequality,
+$1 = (\sum_i 1 \cdot f_i)^2 \leq E\sum_i f_i^2$, so $\sum_i f_i^2 \geq 1/E$. For the upper bound,
+$\sum_i f_iP_i \leq \max_i f_i\sum_i P_i = \max_i f_i \leq 1$, because $P$ is an average of probability vectors and sums to one.
+
+(b) If $f_i = 1/E$ for all $i$, $\mathcal L_{\text{aux}} = \sum_i P_i = 1$; if $P_i = 1/E$, $\mathcal L_{\text{aux}} = \sum_i f_i = 1$.
+
+(c) If $p(\mathbf x_t)$ is the basis vector of the expert it is dispatched to, then $p_i(\mathbf x_t) = 1$ when $i(\mathbf x_t) = i$ and
+$0$ otherwise, so $P_i = f_i$ and $\mathcal L_{\text{aux}} = E\sum_i f_i^2 \geq 1$ by the inequality in (a). Equality in the Cauchy-Schwarz
+inequality holds exactly when $f$ is proportional to $(1, \dots, 1)$, that is uniform. Since $0 \leq f_i \leq 1$, $f_i^2 \leq f_i$
+with equality only for $f_i \in \{0, 1\}$, so $\sum_i f_i^2 \leq 1$ with equality exactly when one $f_i$ is $1$.
+
+(d) The softmax has $\partial p_i/\partial s_j = p_i(\delta_{ij} - p_j)$, and $s_j(\mathbf x_t)$ enters only $P$, through
+$p(\mathbf x_t)$. Hence
+$\partial\mathcal L_{\text{aux}}/\partial s_j(\mathbf x_t) = (E/m)\sum_i f_i\,p_i(\mathbf x_t)(\delta_{ij} - p_j(\mathbf x_t))
+= (E/m)\big(f_jp_j(\mathbf x_t) - p_j(\mathbf x_t)\sum_i f_ip_i(\mathbf x_t)\big)$, which is the formula. $\square$
+
+Part (d) is the mechanism. The dispatch fractions $f$ are piecewise constant in the logits, so, as Fedus notes, only $P$ is
+differentiable, and the gradient through $P$ lowers the logit $s_j(\mathbf x_t)$ exactly when expert $j$ receives more than the
+token's probability-weighted average load $\bar f(\mathbf x_t)$. The loss is added to the training loss with a coefficient,
+$\alpha\,\mathcal L_{\text{aux}}$ with $\alpha = 10^{-2}$ in the Switch Transformer, "sufficiently large to ensure load balancing
+while small enough to not to overwhelm the primary cross-entropy objective" [@fedusSwitchTransformersScaling2021, Sec. 2.2].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The simplest batch is perfectly balanced and routed with certainty. It checks parts (b) and (c) at their common point.
+
+::: {#exm-moe-lb-balanced}
+#### A perfectly balanced batch
+
+Four tokens, four experts, each token's router probabilities a different basis vector. Then $f = P = (1/4, 1/4, 1/4, 1/4)$ and
+$\mathcal L_{\text{aux}} = 4 \cdot 4 \cdot (1/16) = 1$, the value of part (b) and the minimum of part (c).
+:::
+
+The opposite batch sends every token to the same expert with certainty. It reaches the upper bound of part (a).
+
+::: {#exm-moe-lb-collapse}
+#### Collapse onto one expert
+
+If all $m$ tokens have $p(\mathbf x_t) = (1, 0, \dots, 0)$, then $f = P = (1, 0, \dots, 0)$ and $\mathcal L_{\text{aux}} = E$; with
+$E = 128$, the number of experts of the Switch models of @fedusSwitchTransformersScaling2021 [Table 1], the loss is $128$.
+This is the state Shazeer observed without auxiliary losses.
+:::
+
+A small batch with ordinary probabilities shows all the quantities at once. The next examples reuse it.
+
+::: {#exm-moe-lb-four-tokens}
+#### Four tokens, four experts
+
+Let $E = 4$ and four tokens with router probabilities $(0.7, 0.1, 0.1, 0.1)$, $(0.6, 0.2, 0.1, 0.1)$, $(0.1, 0.6, 0.2, 0.1)$ and
+$(0.2, 0.1, 0.1, 0.6)$. They are dispatched to experts $1, 1, 2, 4$, so $f = (0.5, 0.25, 0, 0.25)$, and
+$P = (0.4, 0.25, 0.125, 0.225)$. Then $\sum_i f_iP_i = 0.2 + 0.0625 + 0 + 0.05625 = 0.31875$ and $\mathcal L_{\text{aux}} = 1.275$,
+between the bounds $\sum_i f_i^2 = 0.375$ and $E\max_i f_i = 2$ of part (a).
+:::
+
+A larger hand-made batch shows what an uneven load looks like. If the router is confident, part (c) turns the histogram of
+loads into the value of the loss.
+
+::: {#exm-moe-lb-histogram}
+#### A routing histogram
+
+Sixty-four tokens are routed to eight experts with top-1 routing, and the experts receive $13, 11, 9, 8, 7, 6, 5, 5$ tokens
+(@fig-moe-routing-histogram). With a confident router,
+$\mathcal L_{\text{aux}} = 8\sum_i f_i^2 = 8 \cdot (13^2 + 11^2 + 9^2 + 8^2 + 7^2 + 6^2 + 5^2 + 5^2)/64^2 = 8 \cdot 570/4096 = 1.113$.
+The busiest expert receives $1.6$ times its share, yet the loss is only $11\%$ above its minimum.
+
+![Loads of eight experts for a hand-made routing of sixty-four tokens, with the capacities for capacity factors $1$ and $1.25$. Tokens above the dashed line would be dropped at capacity factor $1$.](figures/moe-routing-histogram.svg){#fig-moe-routing-histogram width=70%}
+:::
+
+Part (b) has a warning in it: the loss can equal one for a batch that is not balanced at all. An indifferent router with
+the tie rule of top-1 routing gives the extreme case.
+
+::: {#exm-moe-lb-uniform-p}
+#### Value one without balance
+
+If the router is zero, every token has $p(\mathbf x_t) = (1/E, \dots, 1/E)$, all ties are broken in favour of expert $1$, and
+$f = (1, 0, \dots, 0)$. Since $P$ is uniform, $\mathcal L_{\text{aux}} = 1$ by part (b), although every token goes to one expert.
+A value of one certifies balance only together with part (c), that is, for a confident router.
+:::
+
+Fedus and coauthors explain the factor $E$ in front of the sum. Part (b) gives the reason in one line.
+
+::: {#exm-moe-lb-scaling}
+#### Why the factor $E$
+
+Under uniform routing $\sum_i f_iP_i = \sum_i (1/E)(1/E) = 1/E$, so the sum alone would shrink as experts are added. The loss
+"is multiplied by expert count $N$ to keep the loss constant as the number of experts varies"
+[@fedusSwitchTransformersScaling2021, Sec. 2.2], where $N$ is their notation for $E$. With the factor, the balanced value is
+$1$ for every $E$, and the same coefficient $\alpha$ can be used for models with different numbers of experts.
+:::
+
+Part (d) tells each token which logits to raise and which to lower. The example evaluates it on the first token of
+@exm-moe-lb-four-tokens.
+
+::: {#exm-moe-lb-gradient}
+#### Which logits the loss lowers
+
+For the first token of @exm-moe-lb-four-tokens, $\bar f = 0.7 \cdot 0.5 + 0.1 \cdot 0.25 + 0.1 \cdot 0 + 0.1 \cdot 0.25 = 0.4$, and with
+$E/m = 1$ the derivatives are $0.7(0.5 - 0.4) = 0.07$, $0.1(0.25 - 0.4) = -0.015$, $0.1(0 - 0.4) = -0.04$ and $-0.015$. A gradient
+step lowers the logit of expert $1$, which has half the batch, and raises the others, most of all that of the idle expert $3$.
+:::
+
+Part (a) allows values below one, and they occur. The example is the one announced before the theorem; it shows that uniform
+routing is not a global minimiser when the router is unsure.
+
+::: {#exm-moe-lb-below-one}
+#### A value below one
+
+Let $E = 2$ and four tokens: three with $p = (1/2, 1/2)$, dispatched to expert $1$ by the tie rule, and one with $p = (0, 1)$. Then
+$f = (3/4, 1/4)$, $P = (3/8, 5/8)$ and $\mathcal L_{\text{aux}} = 2\,(3/4 \cdot 3/8 + 1/4 \cdot 5/8) = 7/8$. Replacing $1/2$ by
+$1/2 + \epsilon$ and $(0, 1)$ by a softmax close to it gives router outputs that a real router can produce, with a loss as close
+to $7/8$ as desired. The last exercise of this unit proves that $7/8$ is the smallest value for two experts.
+:::
+
+Shazeer's importance loss is the squared coefficient of variation of the importances $\mathrm{Importance}_i = \sum_t g_i(\mathbf x_t)$
+[@shazeerOutrageouslyLargeNeural2017, Sec. 4, Eqs. (6)-(7)]. It is related to the Switch loss with $P$ in place of $f$, and
+Shazeer's measurements show how unbalanced an unregularised router is.
+
+::: {#exm-moe-lb-importance}
+#### Shazeer's importance loss
+
+The importances sum to $m$, since every token's gates sum to one. With the population standard deviation, writing
+$\tilde I_i = \mathrm{Importance}_i/m$, one finds $\mathrm{CV}^2 = E\sum_i \tilde I_i^2 - 1$, as the fourth exercise of this unit shows. Without
+auxiliary losses Shazeer measured $\mathrm{CV} = 3.04$ for $E = 256$ [@shazeerOutrageouslyLargeNeural2017, App. A, Table 6], so
+$E\sum_i \tilde I_i^2 = 10.24$; importance spread evenly over $r$ experts gives $E/r$, so the router behaved as if it used about
+$256/10.24 \approx 25$ experts. With $w_{\text{importance}} = 0.2$ the CV fell to $0.06$, $E\sum_i\tilde I_i^2 = 1.0036$.
+:::
+
+The coefficient $\alpha$ converts the loss into nats added to the training loss. The last example combines the bounds of
+part (a) with Fedus's value of $\alpha$.
+
+::: {#exm-moe-lb-coefficient}
+#### What the auxiliary term costs
+
+With $\alpha = 10^{-2}$, a balanced confident router adds $0.01$ to the training loss and a collapsed one $0.01E$, which is
+$1.28$ nats for $E = 128$, comparable to the language-modelling loss itself. The imbalance of @exm-moe-lb-histogram costs only
+$0.01 \cdot 0.113 = 0.0011$ nats more than balance. The term is a strong penalty against collapse and a gentle one against
+moderate imbalance; the capacity of the next unit deals with the rest.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise computes the loss for a small batch. It is the direct check of the definitions of $f$, $P$ and
+$\mathcal L_{\text{aux}}$.
+
+::: {#exr-moe-lb-three-tokens}
+#### Three tokens, three experts
+
+Let $E = 3$ and three tokens with router probabilities $(0.5, 0.3, 0.2)$, $(0.2, 0.5, 0.3)$ and $(0.6, 0.2, 0.2)$. Compute $f$,
+$P$ and $\mathcal L_{\text{aux}}$, and check the bounds of part (a).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The tokens go to experts $1, 2, 1$, so $f = (2/3, 1/3, 0)$, and $P = (1.3, 1.0, 0.7)/3 = (0.433, 0.333, 0.233)$. Then
+$\sum_i f_iP_i = (2/3)(1.3/3) + (1/3)(1/3) = 3.6/9 = 0.4$ and $\mathcal L_{\text{aux}} = 1.2$. The bounds are
+$\sum_i f_i^2 = 5/9 = 0.556$ and $E\max_i f_i = 2$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: reads the router probabilities and dispatch decisions of a small top-1 layer on a batch and
+computes the auxiliary loss from them.
+:::
+::::
+:::
+
+Part (b) says that one uniform vector is enough. The second exercise asks for a batch where the loads are balanced but
+the probabilities are not.
+
+::: {#exr-moe-lb-uniform-f}
+#### Balanced loads, unbalanced probabilities
+
+Give a batch of two tokens and two experts with $f$ uniform and $P = (0.74, 0.26)$, and compute $\mathcal L_{\text{aux}}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Take $p(\mathbf x_1) = (0.99, 0.01)$, dispatched to expert $1$, and $p(\mathbf x_2) = (0.49, 0.51)$, dispatched to expert $2$. Then
+$f = (1/2, 1/2)$ and $P = (1.48, 0.52)/2 = (0.74, 0.26)$, and
+$\mathcal L_{\text{aux}} = 2\,(0.5 \cdot 0.74 + 0.5 \cdot 0.26) = 1$, as part (b) predicts. The router is barely past the boundary on
+the second token, which the loss does not see in its value; its gradient (d) is zero for both tokens, since
+$\bar f(\mathbf x_t) = 1/2 = f_j$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: sets the router of a two-expert top-1 layer so that two tokens have these probabilities and
+computes the auxiliary loss and its gradient.
+:::
+::::
+:::
+
+The upper bound of part (a) is reached only in special configurations. The third exercise characterises them.
+
+::: {#exr-moe-lb-upper}
+#### When the upper bound is reached
+
+Prove that $\mathcal L_{\text{aux}} = E\max_i f_i$ if and only if $P_i = 0$ for every $i$ with $f_i < \max_j f_j$. Deduce that a
+softmax router reaches it only when $f$ is uniform.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $M = \max_j f_j$. Then $M - \sum_i f_iP_i = \sum_i (M - f_i)P_i$ is a sum of non-negative terms, zero exactly when $P_i = 0$
+whenever $f_i < M$. A softmax gives every expert positive probability, so $P_i > 0$ for all $i$; the condition then requires
+$f_i = M$ for every $i$, and since $\sum_i f_i = 1$, $f$ is uniform and the bound is $E \cdot (1/E) = 1$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: computes the auxiliary loss and the bound $E\max_i f_i$ over many random batches of a small
+top-1 layer and reports how close they come.
+:::
+::::
+:::
+
+Shazeer's importance loss and the Switch loss look different. The fourth exercise proves the identity used in
+@exm-moe-lb-importance and the lower bound that goes with it.
+
+::: {#exr-moe-lb-importance}
+#### The importance loss as a sum of squares
+
+Let $\mathrm{Importance}_i = \sum_t g_i(\mathbf x_t)$ with gates summing to one for each token, and $\tilde I_i = \mathrm{Importance}_i/m$.
+Prove that the squared coefficient of variation, with the population standard deviation, is $E\sum_i \tilde I_i^2 - 1$, that it is
+at least $0$ with equality exactly for uniform importance, and that it equals $E\sum_i P_i^2 - 1$ for dense softmax gating.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The importances sum to $m$, so their mean is $m/E$ and their population variance is
+$\frac1E\sum_i \mathrm{Importance}_i^2 - (m/E)^2$. Dividing by the squared mean,
+$\mathrm{CV}^2 = \frac{E}{m^2}\sum_i \mathrm{Importance}_i^2 - 1 = E\sum_i \tilde I_i^2 - 1$. Since $\sum_i \tilde I_i = 1$, the
+Cauchy-Schwarz inequality gives $E\sum_i \tilde I_i^2 \geq 1$, with equality exactly when $\tilde I$ is uniform. For dense softmax
+gating $g = p$ (@exm-moe-dense-gating), so $\tilde I = P$. The Switch loss replaces one factor $P$ by $f$, which is what makes it
+sensitive to the load and not only to the importance.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: computes the importances of a batch from the gates of a small layer and compares their
+coefficient of variation with the formula.
+:::
+::::
+:::
+
+Part (d) for a whole token rather than one logit has a structure worth checking. The fifth exercise computes the gradient
+for a token of @exr-moe-lb-three-tokens and proves that its entries always sum to zero.
+
+::: {#exr-moe-lb-gradient-sum}
+#### Gradients that sum to zero
+
+For the first token of @exr-moe-lb-three-tokens compute the three derivatives of part (d). Prove that for every token
+$\sum_j \partial\mathcal L_{\text{aux}}/\partial s_j(\mathbf x_t) = 0$, and explain this by @prp-moe-top-k-gate (c).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Here $E/m = 1$, $f = (2/3, 1/3, 0)$ and $\bar f = 0.5 \cdot 2/3 + 0.3 \cdot 1/3 = 0.433$, so the derivatives are
+$0.5(0.667 - 0.433) = 0.117$, $0.3(0.333 - 0.433) = -0.030$ and $0.2(0 - 0.433) = -0.087$, which sum to zero. In general,
+$\sum_j p_j(f_j - \bar f) = \sum_j p_jf_j - \bar f\sum_j p_j = \bar f - \bar f = 0$. The reason is that the softmax, hence the loss, is
+unchanged when the same constant is added to all logits of a token, so the derivative along $(1, \dots, 1)$ vanishes.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: differentiates the auxiliary loss of a small top-1 layer with respect to one token's router
+logits and prints the derivatives and their sum.
+:::
+::::
+:::
+
+Part (d) singles out the most loaded expert. The sixth exercise proves that the loss never pushes a token toward it.
+
+::: {#exr-moe-lb-most-loaded}
+#### The busiest expert is never favoured
+
+Let $f_i = \max_j f_j$. Prove that $\partial \mathcal L_{\text{aux}}/\partial s_i(\mathbf x_t) \geq 0$ for every token, with equality for
+a softmax router only if $f$ is uniform.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\bar f(\mathbf x_t)$ is an average of the $f_j$ with weights $p_j(\mathbf x_t)$, so $\bar f(\mathbf x_t) \leq \max_j f_j = f_i$, and
+$p_i(\mathbf x_t) > 0$ for a softmax; hence the derivative $(E/m)p_i(f_i - \bar f)$ is non-negative. It is zero only if
+$\bar f(\mathbf x_t) = f_i$, which for positive weights forces $f_j = f_i$ for every $j$, that is $f$ uniform. A gradient step on
+the auxiliary loss therefore never raises any token's logit for the most loaded expert.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: differentiates the auxiliary loss of a small top-1 layer on a batch and checks the sign of
+the derivative for the most loaded expert on every token.
+:::
+::::
+:::
+
+Treating $f$ as fixed, the loss is linear in $P$. The seventh exercise minimises it over all possible $P$ and finds where
+part (d) is heading.
+
+::: {#exr-moe-lb-fixed-f}
+#### Minimising over the probabilities alone
+
+For fixed $f$, prove that the minimum of $E\sum_i f_iP_i$ over probability vectors $P$ is $E\min_i f_i \leq 1$, attained by
+putting all probability on a least loaded expert, with value $1$ exactly when $f$ is uniform.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For a probability vector $P$, $\sum_i f_iP_i \geq \min_i f_i\sum_i P_i = \min_i f_i$, with equality when $P$ is supported on the
+indices where $f$ is smallest; so the minimum is $E\min_i f_i$. Since the minimum is at most the mean, $\min_i f_i \leq 1/E$, with
+equality exactly when all $f_i$ are equal. The linear loss thus pushes probability toward the least loaded experts; once the
+probabilities move, the dispatch decisions change, and $f$ moves with them, which is how the loads are evened out.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: trains only the router of a small top-1 layer on the auxiliary loss from a collapsed start
+and prints the dispatch fractions every few steps.
+:::
+::::
+:::
+
+The lower bound of part (a) uses only that a dispatched probability is at least $1/E$. The eighth exercise interpolates
+between it and part (c) by assuming more confidence.
+
+::: {#exr-moe-lb-confidence}
+#### Confidence sharpens the lower bound
+
+Suppose every token's dispatched probability satisfies $p_{i(\mathbf x_t)}(\mathbf x_t) \geq \beta$. Prove that
+$\mathcal L_{\text{aux}} \geq \beta E\sum_i f_i^2 \geq \beta$, which gives part (a) for $\beta = 1/E$ and part (c) for $\beta = 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+As in (a), $mP_i \geq \sum_{t:\, i(\mathbf x_t) = i} p_i(\mathbf x_t) \geq \beta mf_i$, so $P_i \geq \beta f_i$ and
+$\mathcal L_{\text{aux}} \geq \beta E\sum_i f_i^2 \geq \beta$ by $E\sum_i f_i^2 \geq 1$. Every dispatched probability is at least $1/E$,
+so $\beta = 1/E$ is always allowed and gives $\sum_i f_i^2$; $\beta = 1$ means one-hot probabilities and gives $E\sum_i f_i^2$, part (c).
+A router whose dispatched probabilities all exceed $0.9$ has $\mathcal L_{\text{aux}} \geq 0.9$ however the batch is routed.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: computes, over many batches of a trained small top-1 layer, the smallest dispatched
+probability and the auxiliary loss, and compares them with the bound.
+:::
+::::
+:::
+
+Shazeer explains why balancing importance is not enough: "one expert may receive a few examples with large weights, and
+another may receive many examples with small weights" [@shazeerOutrageouslyLargeNeural2017, Sec. 4]. The ninth exercise
+builds such a batch and asks what the Switch loss makes of it.
+
+::: {#exr-moe-lb-importance-not-load}
+#### Equal importance, unequal loads
+
+Let $E = 2$ and nine tokens: one with $p = (0.9, 0.1)$ and eight with $p = (0.45, 0.55)$. Compute $f$, $P$ and
+$\mathcal L_{\text{aux}}$, and the derivatives of part (d) for both kinds of token.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+One token goes to expert $1$ and eight to expert $2$, so $f = (1/9, 8/9)$, while $P_1 = (0.9 + 8 \cdot 0.45)/9 = 0.5$: the importance
+is balanced and the load is $1 : 8$. By part (b), $\mathcal L_{\text{aux}} = 1$, so the value of the loss does not reveal the
+imbalance. Its gradient does: for the eight tokens $\bar f = 0.45/9 + 0.55 \cdot 8/9 = 0.539$ and, with $E/m = 2/9$,
+$\partial\mathcal L_{\text{aux}}/\partial s_2 = (2/9) \cdot 0.55\,(0.889 - 0.539) = 0.043 > 0$, $\partial\mathcal L_{\text{aux}}/\partial s_1 = -0.043$; for
+the first token $\bar f = 0.189$ and $\partial\mathcal L_{\text{aux}}/\partial s_1 = (2/9) \cdot 0.9\,(0.111 - 0.189) = -0.016$. Every token is
+pushed toward expert $1$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: sets up a two-expert top-1 layer on these nine router outputs and differentiates the
+auxiliary loss with respect to the logits.
+:::
+::::
+:::
+
+The last exercise finds the exact minimum of the loss for two experts. It shows that the value $7/8$ of
+@exm-moe-lb-below-one cannot be beaten, so the lower bound $1/2$ of part (a) is not sharp.
+
+::: {#exr-moe-lb-two-experts}
+#### The smallest value for two experts
+
+Let $E = 2$. Prove that $\mathcal L_{\text{aux}} \geq 7/8$ for every batch routed by top-1 routing.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $a = f_1$; by the symmetry of the two experts we may assume $a \geq 1/2$ (the tie rule only matters for which expert receives
+a tied token, and the argument below uses only $p_{i(\mathbf x_t)}(\mathbf x_t) \geq 1/2$). Since $f_2 = 1 - a$ and $P_2 = 1 - P_1$,
+$\mathcal L_{\text{aux}}/2 = aP_1 + (1 - a)(1 - P_1) = (1 - a) + (2a - 1)P_1$, which is non-decreasing in $P_1$ because
+$2a - 1 \geq 0$. Tokens dispatched to expert $1$ have $p_1 \geq 1/2$ and the others $p_1 \geq 0$, so $P_1 \geq a/2$ and
+$$
+\mathcal L_{\text{aux}} \geq 2\Big((1 - a) + (2a - 1)\frac a2\Big) = 2a^2 - 3a + 2 = 2\Big(a - \frac34\Big)^2 + \frac78 \geq \frac78 .
+$$
+@exm-moe-lb-below-one, with $a = 3/4$, $p_1 = 1/2$ on the dispatched tokens and $p_1 = 0$ on the others, attains the bound.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: searches over router outputs of a two-expert top-1 layer for the smallest auxiliary loss and
+prints the value found.
+:::
+::::
+:::
+::::
+
+## Expert capacity and dropped tokens
+
+Hardware that compiles static tensor shapes cannot give an expert a buffer whose size depends on the routing. The Switch
+Transformer therefore fixes, for each expert, the number of tokens it can process in a batch, its expert capacity, as the
+balanced share of the batch "further expanding by a capacity factor" [@fedusSwitchTransformersScaling2021, Sec. 2.2,
+Eq. (3)]. Tokens beyond the capacity are dropped: "computation is skipped and the token representation is passed directly to
+the next layer through the residual connection". A larger capacity factor drops fewer tokens but wastes computation and
+memory on empty slots [@fedusSwitchTransformersScaling2021, Sec. 2.2 and Fig. 3].
+
+The proposition below counts the dropped tokens. It gives a lower bound valid for every routing and the exact expected number
+under uniform random routing, the routing that zero initialisation produces (@exr-moe-zero-init), with a bound that needs
+only the mean and the variance. Random routing is the reference against which a trained, balanced router is measured; Fedus
+and coauthors report that with the auxiliary loss the fraction dropped was "typically $< 1\%$".
+
+:::: {.statement-box}
+::: {#prp-moe-capacity}
+#### Capacity and dropped tokens
+
+A batch of $m$ tokens is routed by top-$k$ routing (@def-moe-layer) to $E$ experts, expert $i$ receiving $X_i$ tokens, so that
+$\sum_i X_i = km$ and $0 \leq X_i \leq m$. For a **capacity factor** $\gamma > 0$ the **expert capacity** is
+$\kappa = \lfloor \gamma km/E \rfloor$; expert $i$ processes $\min(X_i, \kappa)$ of its tokens and **drops** the other
+$(X_i - \kappa)^+$, where $y^+ = \max(y, 0)$. Let $\mathrm{Drop} = \sum_i (X_i - \kappa)^+$.
+
+(a) $\mathrm{Drop} \geq (km - E\kappa)^+$ for every routing, and no routing drops a token if and only if $\kappa \geq m$.
+
+(b) If each token's selected set is a uniformly random $k$-subset, independently across tokens, then every $X_i$ has the
+binomial law $\mathrm{Bin}(m, k/E)$, and the expected fraction of dropped assignments is
+$$
+\delta = \frac{\mathbb E[\mathrm{Drop}]}{km} = \frac{E}{km}\,\mathbb E\big[(X - \kappa)^+\big], \qquad X \sim \mathrm{Bin}(m, k/E).
+$$
+
+(c) With $\mu = km/E$ and $\sigma^2 = \mu(1 - k/E)$,
+$\ \mathbb E\big[(X - \kappa)^+\big] \leq \tfrac12\Big(\sqrt{\sigma^2 + (\kappa - \mu)^2} - (\kappa - \mu)\Big)$.
+:::
+
+::::
+
+*Proof.* (a) Since $y^+ \geq y$, $\mathrm{Drop} \geq \sum_i (X_i - \kappa) = km - E\kappa$, and $\mathrm{Drop} \geq 0$. A token's $k$
+experts are distinct, so it adds at most one to each $X_i$ and $X_i \leq m$; if $\kappa \geq m$, then $X_i \leq \kappa$ and nothing
+is dropped. If $\kappa < m$, the routing that puts expert $1$ in every token's selected set gives $X_1 = m > \kappa$, so some
+routing drops a token.
+
+(b) A token selects expert $i$ with probability $\binom{E-1}{k-1}/\binom{E}{k} = k/E$ (@exr-moe-shrinking-batch), independently of
+the other tokens, so $X_i$ is a sum of $m$ independent Bernoulli variables with parameter $k/E$, that is $\mathrm{Bin}(m, k/E)$.
+By linearity of expectation $\mathbb E[\mathrm{Drop}] = \sum_i \mathbb E[(X_i - \kappa)^+] = E\,\mathbb E[(X - \kappa)^+]$; the
+dependence between the $X_i$ does not matter, since only their laws enter.
+
+(c) Write $y^+ = (y + |y|)/2$. By the Cauchy-Schwarz inequality,
+$\mathbb E|X - \kappa| \leq \sqrt{\mathbb E[(X - \kappa)^2]} = \sqrt{\sigma^2 + (\mu - \kappa)^2}$, because
+$\mathbb E[(X - \kappa)^2] = \mathrm{Var}(X) + (\mathbb E X - \kappa)^2$ and $\mathrm{Bin}(m, q)$ has mean $mq = \mu$ and variance
+$mq(1 - q) = \sigma^2$. Hence
+$\mathbb E[(X - \kappa)^+] = \frac12\big(\mu - \kappa + \mathbb E|X - \kappa|\big) \leq \frac12\big(\sqrt{\sigma^2 + (\kappa - \mu)^2} - (\kappa - \mu)\big)$.
+$\square$
+
+Part (a) says that a capacity factor below one always drops tokens, and that only $\gamma \geq E/k$ protects against every
+routing, a buffer as large as the batch. Parts (b) and (c) say how much a moderate factor buys when the routing is random.
+At $\gamma = 1$ the expected fraction dropped is of order $\sigma/\mu = \sqrt{(1 - k/E)/\mu}$, which shrinks only like the inverse
+square root of the per-expert batch $\mu$.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The hand-made routing of @fig-moe-routing-histogram is the first example. Counting the bars above each capacity line gives
+the dropped tokens directly.
+
+::: {#exm-moe-cap-histogram}
+#### Dropped tokens in the histogram
+
+There $m = 64$, $E = 8$ and $k = 1$. At $\gamma = 1$, $\kappa = 8$, and the experts with $13$, $11$ and $9$ tokens drop $5 + 3 + 1 = 9$
+tokens, $14.1\%$ of the batch, while the four experts below capacity leave $1 + 2 + 3 + 3 = 9$ slots empty. At $\gamma = 1.25$,
+$\kappa = 10$, the drops fall to $3 + 1 = 4$, $6.25\%$, but of the $80$ slots only $60$ are used.
+:::
+
+The smallest random case can be computed by hand. Two tokens, two experts and one slot each show where the binomial law
+comes from.
+
+::: {#exm-moe-cap-two-tokens}
+#### Two tokens, two experts
+
+Let $m = E = 2$, $k = 1$ and $\gamma = 1$, so $\kappa = 1$. Expert $1$ receives $X \sim \mathrm{Bin}(2, 1/2)$ tokens and drops one
+when $X = 2$, with probability $1/4$, so $\mathbb E[(X - 1)^+] = 1/4$ and $\delta = (2/2) \cdot 1/4 = 1/4$: with probability $1/2$ both
+tokens go to the same expert and one of them is dropped. The bound of part (c), with $\sigma^2 = 1/2$, gives
+$\delta \leq \sqrt{1/2}/2 = 0.354$.
+:::
+
+Part (a) has a consequence that needs no probability. A capacity factor below one drops tokens even under perfect balance.
+
+::: {#exm-moe-cap-forced}
+#### Drops that no router can avoid
+
+With $m = 64$, $E = 8$, $k = 1$ and $\gamma = 0.75$, $\kappa = 6$ and the experts can process $48$ tokens in all; at least
+$64 - 48 = 16$ tokens, a quarter of the batch, are dropped however the router behaves. Factors below one are used only when
+memory forces them.
+:::
+
+A batch of sixteen tokens over four experts is small enough to tabulate. It shows how quickly a capacity factor above one
+reduces the drops.
+
+::: {#exm-moe-cap-sixteen}
+#### Sixteen tokens, four experts
+
+Let $m = 16$, $E = 4$, $k = 1$, so $X \sim \mathrm{Bin}(16, 1/4)$ with $\mu = 4$, $\sigma^2 = 3$. At $\gamma = 1$, $\kappa = 4$ and
+$\mathbb E[(X - 4)^+] = 0.676$, so $\delta = 0.169$; part (c) gives $\delta \leq \sqrt 3/(2 \cdot 4) = 0.217$. At $\gamma = 1.5$,
+$\kappa = 6$ and $\delta = 0.029$, a sixfold reduction for $50\%$ more slots.
+:::
+
+Realistic batches have thousands of tokens per device. The fifth example uses $4096$ tokens and $64$ experts, sizes of
+the order the Switch models use, with $128$ experts in their Table 1.
+
+::: {#exm-moe-cap-realistic}
+#### A batch of 4096 tokens over 64 experts
+
+With $m = 4096$, $E = 64$ and $k = 1$, $\mu = 64$ and $\sigma = \sqrt{63} = 7.94$. The exact fractions are $\delta = 4.94\%$ at
+$\gamma = 1$ ($\kappa = 64$; bound $6.20\%$), $0.127\%$ at $\gamma = 1.25$ ($\kappa = 80$; bound $1.45\%$), $2.7 \times 10^{-6}$ at
+$\gamma = 1.5$ and $1.1 \times 10^{-14}$ at $\gamma = 2$. Under random routing a factor of $1.25$ already meets the "$< 1\%$"
+that Fedus reports with a trained, balanced router.
+:::
+
+For a large per-expert batch the binomial law is close to a normal one. The normal approximation gives the drops at
+$\gamma = 1$ in closed form.
+
+::: {#exm-moe-cap-normal}
+#### The normal approximation
+
+If $X$ is approximately normal with mean $\mu = \kappa$ and standard deviation $\sigma$, then
+$\mathbb E[(X - \mu)^+] \approx \sigma\,\mathbb E[Z^+] = \sigma/\sqrt{2\pi}$ for a standard normal $Z$. For @exm-moe-cap-realistic this is
+$7.94/2.507 = 3.167$, against the exact $3.162$, so $\delta \approx \sigma/(\sqrt{2\pi}\,\mu) = 4.95\%$. The bound of part (c), $\sigma/2$
+at $\gamma = 1$, is larger by the factor $\sqrt{2\pi}/2 = 1.25$.
+:::
+
+With top-2 routing each expert receives twice as many assignments. The larger per-expert batch makes its load relatively
+less variable, as the closing remark of the proof predicts.
+
+::: {#exm-moe-cap-top-two}
+#### Top-2 routing over eight experts
+
+With $m = 4096$, $E = 8$ and $k = 2$, $\mu = 1024$ and $\sigma = \sqrt{768} = 27.7$. At $\gamma = 1$, $\kappa = 1024$ and
+$\delta = 1.08\%$; at $\gamma = 1.25$, $\kappa = 1280$ is more than nine standard deviations above the mean and
+$\delta = 3 \times 10^{-22}$. Few experts with many tokens each need little slack.
+:::
+
+The figure collects the exact fractions as functions of the capacity factor. It compares per-expert batches of $8$, $64$ and
+$512$ tokens and draws the bound of part (c) for the middle one.
+
+::: {#exm-moe-cap-figure}
+#### Drops against the capacity factor
+
+In @fig-moe-overflow, $E = 64$, $k = 1$ and $m = 64\mu$. Below $\gamma = 1$ every curve follows the forced drops
+$1 - \gamma$ of part (a); above it, the curves fall faster the larger $\mu$ is. The bound, dashed, is close at $\gamma = 1$ and far
+too pessimistic in the tail, where it decreases only like $1/(\gamma - 1)$.
+
+![Expected fraction of dropped tokens under uniform random top-1 routing to 64 experts, against the capacity factor, for per-expert batches of 8, 64 and 512 tokens. The dashed curve is the second-moment bound for 64 tokens per expert.](figures/moe-overflow.svg){#fig-moe-overflow width=75%}
+:::
+
+Fedus and coauthors list as an advantage of top-1 routing that "the batch size (expert capacity) of each expert can be at
+least halved since each token is only being routed to a single expert" [@fedusSwitchTransformersScaling2021, Sec. 2.1]. The
+proposition says what the halving costs at a fixed capacity factor.
+
+::: {#exm-moe-cap-switch}
+#### Halving the capacity with top-1 routing
+
+With $m = 4096$, $E = 64$ and $\gamma = 1$, top-2 routing needs $\kappa = 128$ slots per expert and drops $\delta = 3.47\%$ of its
+assignments under random routing; top-1 routing needs $\kappa = 64$, half the memory, and drops $4.94\%$. At $\gamma = 1.25$ the
+fractions are $0.0076\%$ and $0.127\%$. Halving the buffer raises the relative fluctuation of each expert's load by $\sqrt 2$,
+which matters little at $\gamma = 1$ and a lot in the tail.
+:::
+
+Dropped tokens and empty slots are two sides of the same choice. The last example combines both counts for the batch of
+@exm-moe-cap-realistic.
+
+::: {#exm-moe-cap-empty-slots}
+#### What the slack costs
+
+At $\gamma = 1.25$ the $64$ experts have $5120$ slots for $4096$ tokens. Under random routing $64 \cdot 0.081 = 5.2$ tokens are
+dropped on average, so $4090.8$ are processed and $1029$ slots, $20.1\%$, hold padding: the "wasted computation and memory" of
+@fedusSwitchTransformersScaling2021 [Sec. 2.2]. Raising $\gamma$ to $2$ removes the last drops and wastes half of the slots.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise applies the definitions to given loads. It asks for the drops at two capacity factors.
+
+::: {#exr-moe-cap-count}
+#### Counting drops
+
+Sixteen tokens are routed to four experts with top-1 routing, which receive $7, 5, 3, 1$ tokens. Count the dropped tokens and
+the empty slots for $\gamma = 1$ and $\gamma = 1.5$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At $\gamma = 1$, $\kappa = 4$: drops $3 + 1 = 4$, a quarter of the batch, and empty slots $1 + 3 = 4$. At $\gamma = 1.5$,
+$\kappa = 6$: drops $1$, $6.25\%$, and empty slots $1 + 3 + 5 = 9$ of $24$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: builds a four-expert top-1 layer with a capacity factor, routes sixteen tokens and reads the
+per-expert counts and the dropped tokens it reports.
+:::
+::::
+:::
+
+The second exercise asks for the smallest capacity factor that processes a given routing. It is the deterministic
+counterpart of part (a).
+
+::: {#exr-moe-cap-minimal-gamma}
+#### The smallest sufficient capacity factor
+
+Prove that a routing with loads $X_1, \dots, X_E$ drops nothing if and only if $\gamma \geq E\max_i X_i/(km)$. Apply it to
+@exr-moe-cap-count and to @fig-moe-routing-histogram.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Nothing is dropped if and only if $\kappa \geq \max_i X_i$. Since $\max_i X_i$ is an integer, $\lfloor \gamma km/E \rfloor \geq \max_i X_i$
+holds if and only if $\gamma km/E \geq \max_i X_i$, that is $\gamma \geq E\max_i X_i/(km)$. For loads $7, 5, 3, 1$ this is
+$4 \cdot 7/16 = 1.75$; for the histogram, $8 \cdot 13/64 = 1.625$. The required factor is $E$ times the largest dispatch fraction
+$f_i$ of @thm-moe-load-balancing.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: routes a batch through a small top-1 layer, reads the per-expert counts, and checks that the
+computed capacity factor is the smallest with no dropped token.
+:::
+::::
+:::
+
+Part (b) uses only the law of one expert's load. The third exercise asks for the joint structure that it ignores.
+
+::: {#exr-moe-cap-covariance}
+#### Loads are negatively correlated
+
+Under the random routing of part (b), prove that $\mathrm{Cov}(X_i, X_j) = -mk(E - k)/(E^2(E - 1))$ for $i \neq j$, and check that
+$\mathrm{Var}\big(\sum_i X_i\big) = 0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For one token let $I_i$ indicate that it selects expert $i$. It selects both $i$ and $j$ with probability
+$\binom{E-2}{k-2}/\binom{E}{k} = k(k-1)/(E(E-1))$, so
+$\mathrm{Cov}(I_i, I_j) = \frac{k(k-1)}{E(E-1)} - \frac{k^2}{E^2} = \frac{k\,((k-1)E - k(E-1))}{E^2(E-1)} = -\frac{k(E-k)}{E^2(E-1)}$. Tokens are
+independent, so the covariance of the loads is $m$ times this. Then
+$\mathrm{Var}(\sum_i X_i) = E\,m\frac kE\big(1 - \frac kE\big) - E(E-1)\frac{mk(E-k)}{E^2(E-1)} = \frac{mk(E-k)}{E} - \frac{mk(E-k)}{E} = 0$, as it
+must be for the constant $km$. The expected drops need only the marginal laws; their variance would need these covariances.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: routes many random batches through a top-2 layer at initialisation and compares the empirical
+covariance of two experts' loads with the formula.
+:::
+::::
+:::
+
+A small exact computation checks part (b) and part (c) together. The fourth exercise uses four tokens.
+
+::: {#exr-moe-cap-four-tokens}
+#### Four tokens, two experts
+
+Let $m = 4$, $E = 2$, $k = 1$ and $\gamma = 1$. Compute $\delta$ exactly and compare it with the bound of part (c).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\kappa = 2$ and $X \sim \mathrm{Bin}(4, 1/2)$, with $\Pr(X = 3) = 4/16$ and $\Pr(X = 4) = 1/16$, so
+$\mathbb E[(X - 2)^+] = 1 \cdot 4/16 + 2 \cdot 1/16 = 6/16$ and $\delta = (2/4) \cdot 6/16 = 0.1875$. With $\mu = 2$ and $\sigma^2 = 1$, part (c) gives
+$\mathbb E[(X - 2)^+] \leq 1/2$, so $\delta \leq 0.25$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: routes many random batches of four tokens through a two-expert top-1 layer with capacity
+factor 1 and prints the mean fraction of dropped tokens.
+:::
+::::
+:::
+
+At $\gamma = 1$ part (c) takes a simple form. The fifth exercise derives it and evaluates it.
+
+::: {#exr-moe-cap-gamma-one}
+#### The bound at capacity factor one
+
+Suppose $\mu = km/E$ is an integer and $\gamma = 1$. Prove that $\delta \leq \frac12\sqrt{(1 - k/E)/\mu}$, and evaluate it for
+@exm-moe-cap-realistic and @exm-moe-cap-top-two.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Then $\kappa = \mu$, and part (c) gives $\mathbb E[(X - \kappa)^+] \leq \sigma/2$, so $\delta \leq \frac{E}{km}\cdot\frac\sigma2 = \frac{\sigma}{2\mu}
+= \frac12\sqrt{\mu(1 - k/E)}/\mu = \frac12\sqrt{(1 - k/E)/\mu}$. For $\mu = 64$, $k/E = 1/64$ it is $0.0620$; for $\mu = 1024$,
+$k/E = 1/4$ it is $0.0135$, against the exact $4.94\%$ and $1.08\%$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: routes random batches through layers of 64 and 8 experts with capacity factor 1 and compares
+the measured fraction of dropped tokens with the bound.
+:::
+::::
+:::
+
+Drops and empty slots are linked by an exact identity. The sixth exercise proves it and reads it as a trade-off.
+
+::: {#exr-moe-cap-identity}
+#### Drops minus empty slots
+
+Let $\mathrm{Empty} = \sum_i (\kappa - X_i)^+$. Prove that $\mathrm{Drop} - \mathrm{Empty} = km - E\kappa$ for every routing, and deduce
+$\mathbb E[(X - \kappa)^+] = \mu - \kappa + \mathbb E[(\kappa - X)^+]$ under random routing.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For every real $y$, $y^+ - (-y)^+ = y$. With $y = X_i - \kappa$ and summing over $i$,
+$\mathrm{Drop} - \mathrm{Empty} = \sum_i (X_i - \kappa) = km - E\kappa$. Taking expectations under random routing and dividing by $E$
+gives $\mathbb E[(X - \kappa)^+] - \mathbb E[(\kappa - X)^+] = \mu - \kappa$. Once $\kappa$ is fixed, every dropped token is matched by an
+empty slot elsewhere, plus the constant $km - E\kappa$: at $\gamma = 1$ the batch has as many drops as empty slots, as in
+@exm-moe-cap-histogram.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: routes a batch through a small top-1 layer with a capacity factor, reads the dropped tokens
+and the padding, and checks the identity.
+:::
+::::
+:::
+
+For capacity factors well above one, part (c) can be simplified. The seventh exercise derives the simplified form and
+measures how far it is from the truth.
+
+::: {#exr-moe-cap-tail}
+#### The bound in the tail
+
+For $\kappa > \mu$, prove that part (c) implies $\delta \leq (1 - k/E)/(4(\kappa - \mu))$. Evaluate it for @exm-moe-cap-realistic at
+$\gamma = 2$ and compare with the exact value.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With $\Delta = \kappa - \mu > 0$, $\sqrt{\sigma^2 + \Delta^2} - \Delta = \sigma^2/(\sqrt{\sigma^2 + \Delta^2} + \Delta) \leq \sigma^2/(2\Delta)$, so
+$\mathbb E[(X - \kappa)^+] \leq \sigma^2/(4\Delta)$ and $\delta \leq \frac{E}{km}\cdot\frac{\mu(1 - k/E)}{4\Delta} = \frac{1 - k/E}{4\Delta}$. At
+$\gamma = 2$, $\Delta = 64$ and the bound is $0.984/256 = 0.0038$, against the exact $1.1 \times 10^{-14}$. A bound from two moments
+cannot see the exponential decay of the binomial tail; it is useful near $\gamma = 1$, not beyond.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: routes many random batches through a 64-expert top-1 layer with capacity factor 2 and counts
+the dropped tokens.
+:::
+::::
+:::
+
+A design rule asks for the capacity factor that keeps drops below a target. The eighth exercise derives it from the bound
+and compares it with the exact answer.
+
+::: {#exr-moe-cap-design}
+#### A capacity factor for one percent
+
+For $m = 4096$, $E = 64$ and $k = 1$, find the smallest $\kappa$ for which part (c) guarantees $\delta \leq 1\%$, and the
+corresponding $\gamma$. Using @exm-moe-cap-realistic, what does the exact value say?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The guarantee $\delta \leq 0.01$ requires $\frac{1}{2\mu}\big(\sqrt{\sigma^2 + \Delta^2} - \Delta\big) \leq 0.01$ with $\mu = 64$,
+$\sigma^2 = 63$, that is $\sqrt{63 + \Delta^2} \leq \Delta + 1.28$. Squaring, $63 \leq 1.6384 + 2.56\Delta$, so $\Delta \geq 23.97$,
+$\kappa \geq 88$ and $\gamma \geq 88/64 = 1.375$. The exact fraction is already $0.127\%$ at $\gamma = 1.25$, so the bound costs
+about $10\%$ more slots than needed.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: sweeps the capacity factor of a 64-expert top-1 layer on random batches of 4096 tokens and
+prints the measured fraction of dropped tokens.
+:::
+::::
+:::
+
+Shazeer's remedy for the shrinking batch was to combine the batches of many devices. The ninth exercise shows that this
+also reduces the drops at a fixed capacity factor.
+
+::: {#exr-moe-cap-larger-batches}
+#### Larger batches drop less
+
+With $E$ and $k$ fixed and a capacity $\kappa \geq \mu$, prove from part (c) that $\delta \leq \frac12\sqrt{(1 - k/E)/\mu}$, so $\delta \to 0$ as $m \to \infty$. By what factor does the bound fall
+when the batches of $16$ devices are combined?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The function $\Delta \mapsto \sqrt{\sigma^2 + \Delta^2} - \Delta$ is decreasing, since its derivative $\Delta/\sqrt{\sigma^2 + \Delta^2} - 1$ is
+negative. For $\kappa \geq \mu$ the bound of part (c) is therefore at most its value $\sigma/2$ at $\Delta = 0$, and
+$\delta \leq \sigma/(2\mu) = \frac12\sqrt{(1 - k/E)/\mu}$, which tends to $0$ as $\mu = km/E \to \infty$. Combining $16$ devices multiplies
+$m$ and $\mu$ by $16$ and divides the bound by $4$; a capacity buffer that is a fixed fraction of a larger per-expert batch is
+proportionally safer, which is one more reason to give experts large batches
+[@shazeerOutrageouslyLargeNeural2017, Sec. 3.1].
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: trains a tiny MoE model from a configuration, then routes evaluation batches of increasing
+size and plots, per layer, the routing histogram and the fraction of dropped tokens.
+:::
+::::
+:::
+
+The last exercise combines the capacity with the loss of the previous unit. It asks how far a trained router can be from
+balance before a given capacity factor starts dropping tokens.
+
+::: {#exr-moe-cap-and-loss}
+#### Capacity and the auxiliary loss
+
+For a confident router (@thm-moe-load-balancing (c)) with top-1 routing and $\gamma \geq 1$, prove that no token is dropped
+if $\mathcal L_{\text{aux}} \leq 1 + (\gamma_0 - 1)^2/(E - 1)$, where $\gamma_0 = \lfloor \gamma m/E \rfloor E/m$ is the effective capacity
+factor. Evaluate the threshold for $E = 8$ and $\gamma_0 = 1.25$, and check it on @fig-moe-routing-histogram.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Here $\kappa = \gamma_0 m/E$ and, by @exr-moe-cap-minimal-gamma, nothing is dropped if $E\max_i f_i \leq \gamma_0$. For a confident
+router $\mathcal L_{\text{aux}} = E\sum_i f_i^2$. Let $M = \max_i f_i$, attained at $i_0$. The other $E - 1$ fractions sum to $1 - M$, so
+by the Cauchy-Schwarz inequality their squares sum to at least $(1 - M)^2/(E - 1)$, and
+$$
+\frac{\mathcal L_{\text{aux}}}{E} \geq M^2 + \frac{(1 - M)^2}{E - 1} = \frac1E + \frac{E}{E - 1}\Big(M - \frac1E\Big)^2 ,
+$$
+the last step by expanding both sides. Hence $\mathcal L_{\text{aux}} \geq 1 + \frac{(EM - 1)^2}{E - 1}$. If
+$\mathcal L_{\text{aux}} \leq 1 + (\gamma_0 - 1)^2/(E - 1)$, then $(EM - 1)^2 \leq (\gamma_0 - 1)^2$, so $EM \leq \gamma_0$ and no token is
+dropped. For $E = 8$ and $\gamma_0 = 1.25$ the threshold is $1 + 0.0625/7 = 1.0089$. The histogram has $\mathcal L_{\text{aux}} = 1.113$
+(@exm-moe-lb-histogram), above the threshold, and indeed it drops four tokens at $\gamma = 1.25$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: trains a tiny MoE model with the auxiliary loss, reads per batch the auxiliary loss and the
+dropped tokens of each layer, and checks that no batch below the threshold drops a token.
+:::
+::::
+:::
+::::

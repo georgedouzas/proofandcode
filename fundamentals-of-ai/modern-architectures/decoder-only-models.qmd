@@ -1,0 +1,2369 @@
+---
+pagetitle: "From the transformer to the decoder-only language model"
+---
+
+# From the transformer to the decoder-only language model {#sec-decoder-only-models}
+
+Fundamentals of Machine Learning defines the pieces this chapter starts from. Its transformer section
+(@sec-sup-transformers) defines scaled dot-product attention (@def-sup-scaled-dot-product-attention), multi-head attention
+(@def-sup-multi-head-attention) and the sinusoidal positional encoding (@def-sup-sinusoidal-positional-encoding), and
+lists the encoder and decoder blocks of the original transformer [@vaswani2017attention, Sec. 3]. Its section on large
+language models (@sec-sup-large-language-models) defines the next-token objective (@def-sup-language-modeling-objective).
+What those sections state in a line, this section makes precise and proves. The mask that stops a position from reading
+later positions becomes a mathematical object, a set of allowed pairs. Encoder-only, decoder-only, prefix and
+encoder-decoder models become choices of that set. The decoder-only model, which almost every current large language
+model instantiates, is defined block by block. Two theorems follow: the causal mask is exactly what lets one forward pass
+train every position at once and turns the model into a valid autoregressive factorisation, and the number of parameters
+of a decoder-only model is an exact polynomial in its dimensions, close to $12Dd^2$.
+
+The rest of the chapter changes one ingredient of this model at a time: the normalisation and the feed-forward layer,
+the positional encoding, the attention heads, the feed-forward layer again as a mixture of experts, attention itself as a
+state-space layer, and the context length. Every one of those changes is measured against the model defined here.
+
+Conventions follow Fundamentals of Machine Learning: a sequence of $n$ vectors is a matrix with one row per position,
+rows multiply matrices from the left, $d$ is the width, $h$ the number of heads with $d_k = d/h$, $d_{\text{ff}}$ the
+feed-forward width, $D$ the number of layers and $V$ the vocabulary size. The values matrix of attention keeps its bold
+name $\mathbf V$; the plain $V$ is always the vocabulary size. In a softmax, $e^{-\infty} = 0$.
+
+For more on this topic, see @bishop2024deeplearning [Sec. 12.3], @raschkaBuildLargeLanguage2025 [Chs. 1, 3-4],
+@kamathLargeLanguageModels2024 [Secs. 2.5.3, 2.6] and @mallDeepLearningScale2024 [Ch. 13].
+
+## Masked self-attention
+
+In self-attention every position reads every other position. A model trained to predict the token at position $t + 1$
+from the positions up to $t$ must not be allowed to read position $t + 1$, otherwise, as Bishop puts it, it "will simply
+learn to copy the next input directly to the output" [@bishop2024deeplearning, Sec. 12.3.1]. The original transformer
+prevents this "by masking out (setting to $-\infty$) all values in the input of the softmax which correspond to illegal
+connections" [@vaswani2017attention, Sec. 3.2.3]. The definition below records which connections are legal as a set of
+pairs, so that the causal mask and the other masks of the next unit are instances of one notion.
+
+:::: {.statement-box}
+::: {#def-dec-masked-attention}
+#### Mask and masked self-attention
+
+Let $n \geq 1$ and $[n] = \{1, \dots, n\}$. A **mask** on $n$ positions is a set $A \subseteq [n] \times [n]$ of pairs
+$(i, j)$, read "position $i$ may attend to position $j$", whose **row sets** $A(i) = \{j : (i, j) \in A\}$ are all
+nonempty. Its **mask matrix** $\mathbf M_A \in \{0, -\infty\}^{n \times n}$ has $(\mathbf M_A)_{ij} = 0$ if $(i, j) \in A$
+and $-\infty$ otherwise. The mask is **reflexive** if $i \in A(i)$ for every $i$.
+
+For $\mathbf Q, \mathbf K \in \mathbb R^{n \times d_k}$ and $\mathbf V \in \mathbb R^{n \times d_v}$, **masked attention**
+with mask $A$ is
+$$
+\operatorname{Attention}_A(\mathbf Q, \mathbf K, \mathbf V)
+= \operatorname{softmax}\Big(\frac{\mathbf Q \mathbf K^\top}{\sqrt{d_k}} + \mathbf M_A\Big) \mathbf V ,
+$${#eq-dec-masked-attention}
+with the softmax taken along each row. Its row $i$ is $\mathbf y_i = \sum_{j \in A(i)} \alpha_{ij} \mathbf v_j$, with the
+**attention weights**
+$$
+\alpha_{ij} = \frac{\exp(s_{ij})}{\sum_{j' \in A(i)} \exp(s_{ij'})} \quad (j \in A(i)), \qquad \alpha_{ij} = 0 \quad (j \notin A(i)),
+\qquad s_{ij} = \frac{\mathbf q_i^\top \mathbf k_j}{\sqrt{d_k}} .
+$$
+**Masked multi-head self-attention** of $\mathbf H \in \mathbb R^{n \times d}$ with mask $A$, written
+$\operatorname{MHA}_A(\mathbf H)$, is multi-head attention (@def-sup-multi-head-attention) with
+$\mathbf Q = \mathbf K = \mathbf V = \mathbf H$ in which every head uses $\operatorname{Attention}_A$. The **causal mask**
+is $A_{\text{c}} = \{(i, j) \in [n] \times [n] : j \leq i\}$.
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The simplest case has a single position. It shows that the softmax over a row set with one element is the constant $1$,
+whatever the scores are.
+
+::: {#exm-dec-mask-one-position}
+#### One position
+
+For $n = 1$ the only mask is $A = \{(1, 1)\}$, which is causal. The weight is $\alpha_{11} = e^{s_{11}} / e^{s_{11}} = 1$
+for every query and key, so $\mathbf y_1 = \mathbf v_1$: the first position of a causal sequence reads only itself.
+:::
+
+The causal mask matrix is the object implementations build. Writing it for four positions shows its shape and how many
+pairs it allows.
+
+::: {#exm-dec-causal-matrix-four}
+#### The causal mask on four positions
+
+$$
+\mathbf M_{A_{\text{c}}} = \begin{pmatrix} 0 & -\infty & -\infty & -\infty \\ 0 & 0 & -\infty & -\infty \\ 0 & 0 & 0 & -\infty \\ 0 & 0 & 0 & 0 \end{pmatrix} .
+$$
+Row $i$ allows $i$ pairs, so $|A_{\text{c}}| = 1 + 2 + 3 + 4 = 10$ of the $16$ pairs, and the entries above the diagonal
+are $-\infty$, as in the matrix Raschka builds with `torch.triu` [@raschkaBuildLargeLanguage2025, Sec. 3.5.1].
+:::
+
+With numbers in place of symbols the weights can be computed by hand. Three positions with given scores suffice to see
+that the scores above the diagonal play no role.
+
+::: {#exm-dec-masked-weights-numbers}
+#### Masked weights for three positions
+
+Let the scaled scores below and on the diagonal be $s_{11} = 0.5$, $s_{21} = 1$, $s_{22} = 0$, $s_{31} = 2$, $s_{32} = 1$,
+$s_{33} = 0$; the entries above the diagonal may be anything. Then
+$$
+\boldsymbol\alpha = \begin{pmatrix} 1 & 0 & 0 \\ \frac{e}{e + 1} & \frac{1}{e + 1} & 0 \\ \frac{e^2}{e^2 + e + 1} & \frac{e}{e^2 + e + 1} & \frac{1}{e^2 + e + 1} \end{pmatrix}
+\approx \begin{pmatrix} 1 & 0 & 0 \\ 0.731 & 0.269 & 0 \\ 0.665 & 0.245 & 0.090 \end{pmatrix} .
+$$
+Each row sums to $1$ and the first row ignores $s_{11}$ entirely.
+:::
+
+Raschka computes masked weights in two ways: first the plain softmax, then zeroing and renormalising, and second the
+$-\infty$ shortcut of the definition. His printed numbers show that the two agree.
+
+::: {#exm-dec-raschka-renormalise}
+#### Zeroing and renormalising
+
+In Raschka's six-token example the unmasked softmax gives row $2$ the weights $0.2041$ and $0.1659$ on the first two
+positions, and four more on later positions. Zeroing the four and dividing by $0.2041 + 0.1659 = 0.3700$ gives
+$0.552$ and $0.448$, the values $0.5517$ and $0.4483$ printed after both methods
+[@raschkaBuildLargeLanguage2025, Sec. 3.5.1]. The third exercise below proves that the two methods always agree.
+:::
+
+Bishop draws the causal mask on a sentence whose input is shifted one step to the right behind a start token. The example
+reads off which tokens a prediction may use.
+
+::: {#exm-dec-bishop-across}
+#### Predicting "across"
+
+With inputs $\langle\text{start}\rangle$, I, swam, across, the and targets I, swam, across, the, river, the output that
+predicts "across" sits at position $3$, whose row set under $A_{\text{c}}$ is $\{1, 2, 3\}$: it "can depend only on the
+input tokens '$\langle\text{start}\rangle$' 'I' and 'swam'" [@bishop2024deeplearning, Sec. 12.3.1, Fig. 12.16].
+:::
+
+Sequences of different lengths are batched by padding them to a common length. When the padding token is appended at the
+end, the causal mask alone already protects the real positions.
+
+::: {#exm-dec-right-padding}
+#### Right padding
+
+A batch holds a sequence of $5$ tokens and one of $3$ tokens padded to $5$ with two $\langle\text{pad}\rangle$ tokens at
+positions $4$ and $5$. Under $A_{\text{c}}$ the real positions $1, 2, 3$ of the short sequence have row sets inside
+$\{1, 2, 3\}$, so they never read a pad. The rows of positions $4$ and $5$ do read real tokens, but their outputs are
+dropped from the loss. Bishop adds a separate pad mask in general [@bishop2024deeplearning, Sec. 12.3.1]; for right
+padding and causal attention it changes nothing at the real positions.
+:::
+
+Padding at the start of a sequence is different, and it shows why the definition asks for nonempty row sets. Combining the
+causal mask with a pad mask can leave a row with nothing to attend to.
+
+::: {#exm-dec-left-padding-empty-row}
+#### Left padding and an empty row
+
+Pad a $3$-token sequence on the left to length $5$, so positions $1$ and $2$ hold $\langle\text{pad}\rangle$, and forbid
+attention to pads: the set $\{(i, j) : j \leq i,\ j \geq 3\}$. Its row sets $A(1)$ and $A(2)$ are empty, so it is not a
+mask in the sense of @def-dec-masked-attention, and the softmax of a row of $-\infty$ entries is $0/0$. Implementations
+repair this by letting pad rows attend to themselves, which makes the set a reflexive mask again.
+:::
+
+The mask is not a parameter. The example compares masked multi-head attention with the unmasked layer of Fundamentals of
+Machine Learning.
+
+::: {#exm-dec-mask-no-parameters}
+#### A mask adds no parameters
+
+$\operatorname{MHA}_A$ has the projections $\mathbf W_i^Q, \mathbf W_i^K, \mathbf W_i^V \in \mathbb R^{d \times d_k}$ and
+$\mathbf W_O \in \mathbb R^{h d_k \times d}$ of @def-sup-multi-head-attention, $4d^2$ weights when $d_k = d/h$, for every
+mask $A$. The same trained weights can therefore be run with a different mask, which is how one network can serve as a
+decoder-only model or a prefix model.
+:::
+
+An implementation that skips the masked scores saves about half of the work of the score matrix. The count for a
+realistic context length makes the saving concrete.
+
+::: {#exm-dec-masked-fraction}
+#### How many scores are needed
+
+Under $A_{\text{c}}$ only the $n(n + 1)/2$ allowed scores matter. For a context of $n = 1024$ positions that is
+$524\,800$ of $1\,048\,576$ entries, a fraction $\tfrac12 + \tfrac1{2n} \approx 0.5005$.
+:::
+
+The matrix of causal attention weights has a structure that the later units use repeatedly. The last example identifies it
+and applies it to the numbers of @exm-dec-masked-weights-numbers.
+
+::: {#exm-dec-weight-matrix-triangular}
+#### The causal weight matrix is invertible
+
+Under $A_{\text{c}}$ the weight matrix $\boldsymbol\alpha$ is lower triangular, with rows summing to $1$ and positive
+diagonal entries $\alpha_{ii} = e^{s_{ii}} / \sum_{j \leq i} e^{s_{ij}} > 0$. Its determinant is
+$\prod_i \alpha_{ii} > 0$, so the map $\mathbf V \mapsto \boldsymbol\alpha \mathbf V$ from values to outputs is
+invertible. For @exm-dec-masked-weights-numbers, $\det \boldsymbol\alpha = 1 \cdot 0.269 \cdot 0.090 \approx 0.024$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise is a direct check of the definition. It writes the causal mask matrix for five positions and counts
+its entries in general.
+
+::: {#exr-dec-causal-count}
+#### Counting the causal mask
+
+Write $\mathbf M_{A_{\text{c}}}$ for $n = 5$. Show that for every $n$ the causal mask allows $n(n + 1)/2$ pairs and
+forbids $n(n - 1)/2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For $n = 5$, $\mathbf M_{A_{\text{c}}}$ has zeros on and below the diagonal and $-\infty$ in the ten entries
+$(i, j)$ with $j > i$. In general $A_{\text{c}}(i) = \{1, \dots, i\}$ has $i$ elements, so
+$|A_{\text{c}}| = \sum_{i=1}^n i = n(n + 1)/2$, and the remaining $n^2 - n(n + 1)/2 = n(n - 1)/2$ pairs are forbidden.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the attention weights of one head of SmolLM2-135M on a five-token input and counts the
+nonzero weights in each row, which should be $1, 2, 3, 4, 5$ for a total of $15$.
+:::
+::::
+:::
+
+The second exercise proves that a row of masked attention is an average of the allowed values. It is the property every
+later argument about dependencies rests on.
+
+::: {#exr-dec-rows-stochastic}
+#### Rows are convex combinations
+
+Show that the masked weights satisfy $\alpha_{ij} \geq 0$, $\alpha_{ij} = 0$ for $j \notin A(i)$ and
+$\sum_j \alpha_{ij} = 1$, so that $\mathbf y_i$ lies in the convex hull of $\{\mathbf v_j : j \in A(i)\}$. Where is the
+nonemptiness of $A(i)$ used?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Row $i$ of $\mathbf Q \mathbf K^\top / \sqrt{d_k} + \mathbf M_A$ has the entries $s_{ij}$ for $j \in A(i)$ and $-\infty$
+otherwise. Its softmax has entries $e^{s_{ij}} / Z_i$ for $j \in A(i)$ and $e^{-\infty} / Z_i = 0$ otherwise, with
+$Z_i = \sum_{j' \in A(i)} e^{s_{ij'}}$. Every term of $Z_i$ is positive, and there is at least one term because
+$A(i) \neq \emptyset$; this is where nonemptiness is used, since otherwise $Z_i = 0$. Hence $\alpha_{ij} > 0$ on $A(i)$,
+$\alpha_{ij} = 0$ off it, and $\sum_j \alpha_{ij} = Z_i / Z_i = 1$. Then $\mathbf y_i = \sum_{j \in A(i)} \alpha_{ij} \mathbf v_j$
+is a convex combination of the allowed values.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the attention weights of every head of SmolLM2-135M on one sentence and prints the largest
+deviation of a row sum from $1$ and the largest weight above the diagonal, both zero up to rounding.
+:::
+::::
+:::
+
+The third exercise proves the equivalence that @exm-dec-raschka-renormalise observed on numbers. Raschka states it as the
+absence of "information leakage" from the masked positions.
+
+::: {#exr-dec-mask-then-renormalise}
+#### Masking before or after the softmax
+
+Let $\mathbf s \in \mathbb R^n$ and $\emptyset \neq S \subseteq [n]$. Let $\mathbf w = \operatorname{softmax}(\mathbf s)$ and
+let $\mathbf m$ have $m_j = 0$ for $j \in S$ and $-\infty$ otherwise. Show that
+$\operatorname{softmax}(\mathbf s + \mathbf m)_j = w_j / \sum_{j' \in S} w_{j'}$ for $j \in S$ and $0$ otherwise
+[@raschkaBuildLargeLanguage2025, Sec. 3.5.1].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With $Z = \sum_{j'=1}^n e^{s_{j'}}$ we have $w_j = e^{s_j} / Z$. For $j \in S$,
+$$
+\frac{w_j}{\sum_{j' \in S} w_{j'}} = \frac{e^{s_j} / Z}{\sum_{j' \in S} e^{s_{j'}} / Z} = \frac{e^{s_j}}{\sum_{j' \in S} e^{s_{j'}}}
+= \operatorname{softmax}(\mathbf s + \mathbf m)_j ,
+$$
+and for $j \notin S$ both sides are $0$. The masked entries enter the first method only through $Z$, which cancels, so no
+value at a masked position influences the result.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the unmasked attention scores of one SmolLM2-135M head, applies both methods with NumPy and
+prints the largest difference between the two weight matrices.
+:::
+::::
+:::
+
+Implementations replace $-\infty$ by a large finite negative number. The fourth exercise bounds how much weight then leaks
+to the masked positions.
+
+::: {#exr-dec-finite-mask-leak}
+#### A finite mask value
+
+Replace $-\infty$ by $-m$ with $m > 0$. Let $\Delta_i = \max_j s_{ij} - \max_{j \in A(i)} s_{ij} \geq 0$. Show that the
+total weight on masked positions in row $i$ is at most $(n - |A(i)|)\, e^{\Delta_i - m}$, and evaluate the bound for
+$n = 1024$, $\Delta_i = 50$ and $m = 10^4$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Write $a = \sum_{j \in A(i)} e^{s_{ij}}$ and $b = \sum_{j \notin A(i)} e^{s_{ij} - m}$. The masked weight is
+$b / (a + b) \leq b / a$. Each term of $b$ is at most $e^{\max_j s_{ij} - m}$, so $b \leq (n - |A(i)|) e^{\max_j s_{ij} - m}$,
+and $a \geq e^{\max_{j \in A(i)} s_{ij}}$. Dividing gives $b / a \leq (n - |A(i)|) e^{\Delta_i - m}$. For the numbers
+given the bound is $1023\, e^{-9950}$, about $10^{-4318}$, far below the smallest positive single-precision number, so in
+floating point the leak is exactly $0$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a two-layer causal model from a configuration with the mask value set to $-10^4$ and to
+$-\infty$, and prints the largest difference between the two sets of attention weights.
+:::
+::::
+:::
+
+The fifth exercise looks at the first position of a causal sequence. Its output turns out not to involve attention at all.
+
+::: {#exr-dec-first-position}
+#### The first position is position-wise
+
+Show that row $1$ of $\operatorname{MHA}_{A_{\text{c}}}(\mathbf H)$ is $\mathbf h_1^\top \mathbf W^V \mathbf W_O$, where
+$\mathbf W^V = [\mathbf W_1^V, \dots, \mathbf W_h^V] \in \mathbb R^{d \times h d_k}$. In particular it depends neither on
+the query and key projections nor on $\mathbf h_2, \dots, \mathbf h_n$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+In head $i$, the row set of position $1$ is $A_{\text{c}}(1) = \{1\}$, so by @exm-dec-mask-one-position its weight is
+$\alpha_{11} = 1$ and its output is $\mathbf h_1^\top \mathbf W_i^V$. Concatenating the heads gives
+$[\mathbf h_1^\top \mathbf W_1^V, \dots, \mathbf h_1^\top \mathbf W_h^V] = \mathbf h_1^\top \mathbf W^V$, and the output
+projection gives $\mathbf h_1^\top \mathbf W^V \mathbf W_O$. Neither $\mathbf W_i^Q$, $\mathbf W_i^K$ nor any other row of
+$\mathbf H$ appears.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the hidden states of SmolLM2-135M on two inputs that share their first token and differ
+afterwards, and prints the difference of the first-position states after each layer, which is zero.
+:::
+::::
+:::
+
+The sixth exercise computes causal attention when all scores in a row are equal. Causal attention then computes running
+means, and the exercise inverts them.
+
+::: {#exr-dec-uniform-prefix-means}
+#### Running means
+
+Suppose every score $s_{ij}$ is the same number, for instance because $\mathbf W^Q = \mathbf 0$. Show that causal attention
+gives $\mathbf y_i = \frac1i \sum_{j \leq i} \mathbf v_j$, and recover the values from the outputs.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If all scores in row $i$ equal $c$, then $\alpha_{ij} = e^c / (i\, e^c) = 1/i$ for $j \leq i$, so $\mathbf y_i$ is the
+mean of $\mathbf v_1, \dots, \mathbf v_i$. Then $i \mathbf y_i - (i - 1) \mathbf y_{i-1} = \mathbf v_i$ for $i \geq 2$
+and $\mathbf v_1 = \mathbf y_1$, which inverts the map, as @exm-dec-weight-matrix-triangular predicts: the weight matrix
+$\alpha_{ij} = 1/i$ for $j \leq i$ has the lower bidiagonal inverse with diagonal $i$ and subdiagonal $-(i - 1)$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a one-layer causal model from a configuration with zero query weights, reads its attention
+weights on six tokens and prints the rows, which are $1/i$ on and below the diagonal.
+:::
+::::
+:::
+
+Bishop asks to show that attention without positional encoding is permutation-equivariant. The seventh exercise proves it
+and shows that the causal mask breaks it, so a causal layer distinguishes orders even without positions.
+
+::: {#exr-dec-not-permutation-equivariant}
+#### Order without positions
+
+Let $\operatorname{SA}(\mathbf H) = \operatorname{softmax}(\mathbf H \mathbf W^Q (\mathbf H \mathbf W^K)^\top / \sqrt{d_k}) \mathbf H \mathbf W^V$.
+Show that $\operatorname{SA}(\mathbf P \mathbf H) = \mathbf P \operatorname{SA}(\mathbf H)$ for every permutation matrix
+$\mathbf P$ [@bishop2024deeplearning, Exercise 12.7]. Then show that the causal version is not equivariant: give
+$\mathbf H$ and $\mathbf P$ for $n = 2$ that violate the identity.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The score matrix of $\mathbf P \mathbf H$ is $\mathbf P \mathbf S \mathbf P^\top$, with $\mathbf S$ that of $\mathbf H$:
+its rows are those of $\mathbf S$ reordered, and the entries of each row are reordered by the same permutation. The
+row-wise softmax commutes with both reorderings, so $\operatorname{softmax}(\mathbf P \mathbf S \mathbf P^\top) =
+\mathbf P \operatorname{softmax}(\mathbf S) \mathbf P^\top$, and
+$\operatorname{SA}(\mathbf P \mathbf H) = \mathbf P \operatorname{softmax}(\mathbf S) \mathbf P^\top \mathbf P \mathbf H \mathbf W^V
+= \mathbf P \operatorname{SA}(\mathbf H)$ since $\mathbf P^\top \mathbf P = \mathbf I$.
+
+With the causal mask take $\mathbf W^Q = \mathbf 0$, so the weights are the running means of @exr-dec-uniform-prefix-means,
+and let $\mathbf P$ swap the two rows. With values $\mathbf v_1 \neq \mathbf v_2$ the output is
+$(\mathbf v_1, \frac12(\mathbf v_1 + \mathbf v_2))$, whose swap is $(\frac12(\mathbf v_1 + \mathbf v_2), \mathbf v_1)$,
+whereas the output on the swapped input is $(\mathbf v_2, \frac12(\mathbf v_1 + \mathbf v_2))$. The first rows differ.
+The mask matrix is not invariant, $\mathbf P \mathbf M_{A_{\text{c}}} \mathbf P^\top \neq \mathbf M_{A_{\text{c}}}$, so
+the first argument fails; position $1$, for example, always sees exactly one value.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a one-layer causal model and a one-layer bidirectional model without positional encoding
+from configurations, feeds a sequence and its reversal, and prints whether each output is the reversal of the other.
+:::
+::::
+:::
+
+Bishop also asks to write self-attention as one large linear map of the whole sequence. The eighth exercise does so with the
+weights held fixed and finds the block structure the causal mask imposes.
+
+::: {#exr-dec-sparse-matrix}
+#### Attention as a block matrix
+
+Fix the weights $\alpha_{ij}$ of one head and the matrices $\mathbf W^V \in \mathbb R^{d \times d}$ and
+$\mathbf W_O \in \mathbb R^{d \times d}$. Write the map from the stacked input
+$(\mathbf h_1; \dots; \mathbf h_n) \in \mathbb R^{nd}$ to the stacked output as an $nd \times nd$ matrix, show that its
+blocks share one $d \times d$ matrix, and show that it is block lower triangular under $A_{\text{c}}$
+[@bishop2024deeplearning, Exercise 12.6].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The output row is $\mathbf y_i^\top = \sum_j \alpha_{ij} \mathbf h_j^\top \mathbf W^V \mathbf W_O$; as a column,
+$\mathbf y_i = \sum_j \alpha_{ij} \mathbf B \mathbf h_j$ with $\mathbf B = (\mathbf W^V \mathbf W_O)^\top$. The stacked map
+is the $nd \times nd$ matrix with block $(i, j)$ equal to $\alpha_{ij} \mathbf B$, that is,
+$\boldsymbol\alpha \otimes \mathbf B$. All blocks are multiples of the single matrix $\mathbf B$, so the $n^2 d^2$ entries
+of a general linear map are replaced by $d^2$ shared ones and $n^2$ weights. Under $A_{\text{c}}$, $\alpha_{ij} = 0$ for
+$j > i$, so every block above the block diagonal is zero.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the attention weights of one SmolLM2-135M head on four tokens and prints the zero pattern of
+$\boldsymbol\alpha \otimes \mathbf B$ for a random $3 \times 3$ matrix $\mathbf B$, which is block lower triangular.
+:::
+::::
+:::
+
+The weights themselves depend on the input through queries and keys, so the block matrix of the previous exercise is only
+part of the story. The ninth exercise proves the triangular structure for the full derivative.
+
+::: {#exr-dec-jacobian-block-triangular}
+#### The Jacobian of causal attention
+
+Show that for $\mathbf Y = \operatorname{MHA}_{A_{\text{c}}}(\mathbf H)$ the Jacobian blocks
+$\partial \mathbf y_i / \partial \mathbf h_j$ vanish for $j > i$, including the dependence through queries and keys.
+Conclude that a loss that depends only on $\mathbf y_i$ sends no gradient to $\mathbf h_j$ for $j > i$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+In each head, $\mathbf y_i$ is computed from $\mathbf q_i = \mathbf W_i^{Q\top} \mathbf h_i$ and from
+$\mathbf k_j, \mathbf v_j$ for $j \leq i$ only, because the scores $s_{ij}$ with $j > i$ receive $-\infty$ and their
+exponentials are the constant $0$. Hence $\mathbf y_i = f_i(\mathbf h_1, \dots, \mathbf h_i)$ for a differentiable
+$f_i$ that does not take $\mathbf h_j$, $j > i$, as an argument, and the partial derivatives with respect to those
+arguments are zero. Concatenation and the output projection act on each row separately and keep this. By the chain rule
+$\partial \ell / \partial \mathbf h_j = \sum_i (\partial \mathbf y_i / \partial \mathbf h_j)^\top \partial \ell / \partial \mathbf y_i$,
+which is zero for $j > i$ when $\ell$ depends on $\mathbf y_i$ alone.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the hidden states of SmolLM2-135M after one layer on a sentence and on the same sentence
+with its last token changed, and prints which positions changed, only the last.
+:::
+::::
+:::
+
+The last exercise proves the property that the theorem of this section is built on. Under the causal mask, attention on a
+sequence and attention on any of its prefixes agree on the prefix.
+
+::: {#exr-dec-truncation}
+#### Causal attention commutes with truncation
+
+For $\mathbf H \in \mathbb R^{n \times d}$ and $t \leq n$ let $\mathbf H_{1:t}$ be its first $t$ rows. Show that the first
+$t$ rows of $\operatorname{MHA}_{A_{\text{c}}}(\mathbf H)$, with the causal mask on $n$ positions, equal
+$\operatorname{MHA}_{A_{\text{c}}}(\mathbf H_{1:t})$, with the causal mask on $t$ positions. Show that the statement is
+false for the bidirectional mask $[n] \times [n]$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Fix a head and $i \leq t$. In both computations the row set of $i$ is $\{1, \dots, i\}$, and the queries, keys and values
+of positions $1, \dots, i$ are computed from the same rows $\mathbf h_1, \dots, \mathbf h_i$ with the same projections.
+So the scores $s_{ij}$, $j \leq i$, the weights $\alpha_{ij}$ and the output $\sum_{j \leq i} \alpha_{ij} \mathbf v_j$ are
+identical. Concatenation and $\mathbf W_O$ act row by row, so row $i$ of the two results agrees for every $i \leq t$.
+
+Under the bidirectional mask, row $1$ of the full computation averages over all $n$ values while row $1$ of the truncated
+one averages over $t$ of them. With equal scores, $n = 2$, $t = 1$ and $\mathbf v_1 \neq \mathbf v_2$, the first gives
+$\frac12(\mathbf v_1 + \mathbf v_2)$ and the second $\mathbf v_1$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the logits of SmolLM2-135M on a sentence and on each of its prefixes and prints the largest
+difference between the logits at shared positions, zero up to rounding.
+:::
+::::
+:::
+::::
+
+## Encoder, decoder and prefix masks
+
+Transformer language models are usually sorted by the parts of the original encoder-decoder they keep: encoders such as
+BERT, decoders such as GPT, and the full encoder-decoder such as T5 [@kamathLargeLanguageModels2024, Secs. 2.5.3, 2.6;
+@bishop2024deeplearning, Secs. 12.3.1-12.3.4]. Kamath compares them by their attention patterns and adds a fourth, the
+prefix decoder, which "can attend bi-directionally to a prefix of tokens while maintaining unidirectional attention for
+the rest" [@kamathLargeLanguageModels2024, Sec. 2.5.3.3, Fig. 2.8]. The definition below names the three masks behind
+these families; the parameters of a layer do not depend on the mask (@exm-dec-mask-no-parameters), so the families differ
+in their masks and in their training objectives, not in their layers.
+
+:::: {.statement-box}
+::: {#def-dec-attention-patterns}
+#### Bidirectional, causal and prefix masks
+
+On $n$ positions, the **bidirectional mask** is $A_{\text{bi}} = [n] \times [n]$, the causal mask is $A_{\text{c}}$ of
+@def-dec-masked-attention, and for $0 \leq p \leq n$ the **prefix mask** with prefix length $p$ is
+$$
+A_p = \{(i, j) \in [n] \times [n] : j \leq \max(i, p)\} .
+$${#eq-dec-prefix-mask}
+A transformer language model is **encoder-only** if all its self-attention layers use $A_{\text{bi}}$, **decoder-only** if
+they all use $A_{\text{c}}$, and a **prefix language model** if they all use $A_p$, the first $p$ positions holding the
+input and the others the output. An **encoder-decoder** model has two stacks: an encoder whose self-attention layers use
+$A_{\text{bi}}$ on a source sequence of length $m$, and a decoder whose layers apply self-attention with $A_{\text{c}}$ to
+a target sequence of length $n$ and then **cross-attention**, multi-head attention whose queries come from the target
+positions and whose keys and values come from all $m$ outputs of the encoder [@vaswani2017attention, Sec. 3.2.3].
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The three masks are easiest to compare written side by side. Four positions and a prefix of two are enough to see every
+feature.
+
+::: {#exm-dec-patterns-four}
+#### The three masks on four positions
+
+Writing $1$ for an allowed pair and $0$ for a forbidden one,
+$$
+A_{\text{bi}}: \begin{pmatrix} 1&1&1&1\\1&1&1&1\\1&1&1&1\\1&1&1&1 \end{pmatrix}, \qquad
+A_{\text{c}}: \begin{pmatrix} 1&0&0&0\\1&1&0&0\\1&1&1&0\\1&1&1&1 \end{pmatrix}, \qquad
+A_2: \begin{pmatrix} 1&1&0&0\\1&1&0&0\\1&1&1&0\\1&1&1&1 \end{pmatrix} .
+$$
+The prefix mask is bidirectional inside the top-left $2 \times 2$ block and causal elsewhere.
+:::
+
+The prefix length interpolates between the other two masks. Its extreme values show that the definition contains the
+causal and the bidirectional mask as special cases.
+
+::: {#exm-dec-prefix-extremes}
+#### Extreme prefix lengths
+
+For $p = 0$ and $p = 1$, $\max(i, p) = i$ for every $i \geq 1$, so $A_0 = A_1 = A_{\text{c}}$: a prefix of one token is no
+prefix at all. For $p = n$, $\max(i, n) = n$, so $A_n = A_{\text{bi}}$.
+:::
+
+A picture of the three masks on six positions makes the block structure of the prefix mask visible. The dashed lines mark
+the end of the prefix.
+
+::: {#exm-dec-patterns-figure}
+#### The three masks drawn
+
+@fig-dec-mask-patterns shows $A_{\text{bi}}$, $A_{\text{c}}$ and $A_3$ for $n = 6$. Each filled cell is a pair
+$(i, j)$ that the query at position $i$ may attend to.
+
+![The bidirectional, causal and prefix masks on six positions, with the allowed pairs filled. The prefix mask ($p = 3$) is bidirectional in the top-left block and causal below it.](figures/dec-mask-patterns.svg){#fig-dec-mask-patterns width=95%}
+:::
+
+Counting the allowed pairs gives the size of the score computation that each mask needs. The count for the prefix mask
+splits into the prefix rows and the causal rows.
+
+::: {#exm-dec-prefix-count}
+#### How many pairs a prefix mask allows
+
+Rows $i \leq p$ of $A_p$ allow $p$ pairs each and rows $i > p$ allow $i$, so
+$|A_p| = p^2 + \sum_{i = p + 1}^n i = \frac{n(n + 1)}2 + \frac{p(p - 1)}2$. In @fig-dec-mask-patterns, $|A_3| = 21 + 3 = 24$
+against $|A_{\text{c}}| = 21$ and $|A_{\text{bi}}| = 36$.
+:::
+
+An encoder-only model is trained to fill in masked tokens, and Bishop's example shows what the bidirectional mask buys for
+that task. A causal model could not see the word that disambiguates the gap.
+
+::: {#exm-dec-bert-bidirectional}
+#### Filling a gap needs the right context
+
+BERT is trained on inputs such as "I $\langle\text{mask}\rangle$ across the river to get to the
+$\langle\text{mask}\rangle$ bank" and must predict "swam" at the second position [@bishop2024deeplearning, Sec. 12.3.3].
+Under $A_{\text{bi}}$ that position reads "across" and "river"; under $A_{\text{c}}$ it would read only "I".
+:::
+
+The price of the bidirectional mask is that fewer positions carry a training target. Bishop notes that an encoder "is less
+efficient since only a fraction of the sequence tokens are used as training labels".
+
+::: {#exm-dec-targets-per-sequence}
+#### Targets per sequence
+
+A decoder-only model trained on a sequence of $n = 512$ tokens predicts every token after the first, $511$ targets. A
+masked-token model that masks $15\%$ of the tokens has about $0.15 \times 512 \approx 77$ targets in the same sequence
+[@bishop2024deeplearning, Sec. 12.3.3], about one seventh as many.
+:::
+
+The original transformer is the encoder-decoder of the definition. Its three kinds of attention use three different
+allowed sets.
+
+::: {#exm-dec-encoder-decoder-translation}
+#### The original transformer
+
+The transformer of Vaswani et al. has $6$ encoder and $6$ decoder layers of width $d = 512$ [@vaswani2017attention,
+Sec. 3.1]. For a source of $m$ tokens and a target of $n$ tokens, encoder self-attention allows all $m^2$ pairs, decoder
+self-attention the $n(n + 1)/2$ causal pairs, and cross-attention all $nm$ pairs from target queries to source keys, so
+that "every position in the decoder" can "attend over all positions in the input sequence" [@vaswani2017attention,
+Sec. 3.2.3].
+:::
+
+Kamath motivates the prefix decoder with dialogue. The prefix is the conversation so far and the output is the next reply.
+
+::: {#exm-dec-prefix-dialogue}
+#### A prefix language model for dialogue
+
+A dialogue history of $p = 200$ tokens followed by a reply of $50$ tokens is one sequence of $n = 250$ positions under
+$A_{200}$. Every history token reads the whole history, and every reply token reads the whole history and the reply up to
+itself [@kamathLargeLanguageModels2024, Sec. 2.5.3.3]. The reply is still generated one token at a time.
+:::
+
+Kamath and Mall trace current models back to one representative of each family. Their sizes show that the same layer
+appears in all three.
+
+::: {#exm-dec-three-families}
+#### BERT, T5 and GPT
+
+BERT-base is encoder-only with $12$ layers of width $768$ and about $110$ million parameters, T5 is an encoder-decoder
+"closely resembl[ing] the original Transformer design", and the GPT models are decoder-only, from $12$ layers of width
+$768$ for GPT-1 to $96$ layers of width $12\,288$ for GPT-3 [@kamathLargeLanguageModels2024, Secs. 2.6.1-2.6.3,
+Table 2.3]. Mall names BERT and GPT as the first two models to show the emergence and homogenisation that define a
+foundation model [@mallDeepLearningScale2024, Ch. 13].
+:::
+
+The last example relates the encoder-decoder to the prefix mask. Read on the concatenation of source and target, the pairs
+its attention layers allow form exactly a prefix mask.
+
+::: {#exm-dec-encoder-decoder-as-prefix}
+#### An encoder-decoder reads like a prefix model
+
+Place the source at positions $1, \dots, m$ and the target at $m + 1, \dots, m + n$. Encoder self-attention lets source
+position $i$ read all of $\{1, \dots, m\} = A_m(i)$. Decoder self-attention and cross-attention together let target
+position $m + t$ read the source and the targets up to itself, $\{1, \dots, m + t\} = A_m(m + t)$,
+as the eighth exercise below proves. The two architectures differ in other ways: the encoder-decoder uses separate
+weights for source and target, and its decoder reads only the last encoder layer, whereas a prefix model reads the prefix
+at the same layer.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise is a direct check of the definition of the prefix mask. It writes one out and lists its row sets.
+
+::: {#exr-dec-prefix-five}
+#### A prefix mask on five positions
+
+Write $A_2$ for $n = 5$ as a $0/1$ matrix and list its row sets.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$A_2(1) = A_2(2) = \{1, 2\}$, $A_2(3) = \{1, 2, 3\}$, $A_2(4) = \{1, 2, 3, 4\}$, $A_2(5) = \{1, \dots, 5\}$, so the matrix
+has rows $(1,1,0,0,0)$, $(1,1,0,0,0)$, $(1,1,1,0,0)$, $(1,1,1,1,0)$ and $(1,1,1,1,1)$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a one-layer prefix model with $p = 2$ from a configuration, reads its attention weights on
+five tokens and prints their zero pattern.
+:::
+::::
+:::
+
+The second exercise proves the count of @exm-dec-prefix-count. It also compares the cost of the three masks.
+
+::: {#exr-dec-prefix-count-proof}
+#### The size of a prefix mask
+
+Prove $|A_p| = n(n + 1)/2 + p(p - 1)/2$ for $1 \leq p \leq n$, and show
+$|A_{\text{c}}| \leq |A_p| \leq |A_{\text{bi}}|$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For $i \leq p$, $A_p(i) = \{1, \dots, p\}$ has $p$ elements; for $i > p$, $A_p(i) = \{1, \dots, i\}$ has $i$. Hence
+$|A_p| = p \cdot p + \sum_{i = p + 1}^n i = p^2 + \frac{n(n + 1)}2 - \frac{p(p + 1)}2 = \frac{n(n + 1)}2 + \frac{p(p - 1)}2$.
+The added term is $\geq 0$, which gives the first inequality, and $|A_n| = \frac{n(n + 1)}2 + \frac{n(n - 1)}2 = n^2$
+with $|A_p|$ increasing in $p$, which gives the second.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds prefix models with $n = 6$ and $p = 0, \dots, 6$ from configurations and prints the number
+of nonzero attention weights in one head, which follows the formula.
+:::
+::::
+:::
+
+The third exercise compares the number of training targets of the two objectives on a whole corpus. It turns
+@exm-dec-targets-per-sequence into a general statement.
+
+::: {#exr-dec-targets-corpus}
+#### Targets in a corpus
+
+A corpus of $T$ tokens is cut into sequences of length $n$. How many next-token targets does a decoder-only model get, and
+how many masked-token targets does an encoder-only model get with masking rate $r$? Give the ratio for $n = 512$ and
+$r = 0.15$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+There are $T/n$ sequences. Each gives $n - 1$ next-token targets, $T(n - 1)/n$ in all, and about $rn$ masked targets, $rT$
+in all. The ratio is $(n - 1)/(rn) = 511 / 76.8 \approx 6.65$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: trains a tiny causal and a tiny masked-token model from configurations on the same text and prints
+the number of target positions each loss averages over.
+:::
+::::
+:::
+
+The theorem of this section needs masks that are reflexive and transitive. The fourth exercise checks both properties for
+the masks of the definition.
+
+::: {#exr-dec-masks-transitive}
+#### Reflexive and transitive masks
+
+A mask $A$ is **transitive** if $(i, j) \in A$ and $(j, k) \in A$ imply $(i, k) \in A$. Show that $A_{\text{bi}}$,
+$A_{\text{c}}$ and every $A_p$ are reflexive and transitive.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$A_{\text{bi}}$ contains every pair. For $A_p$ (which includes $A_{\text{c}} = A_0$): $i \leq \max(i, p)$ gives
+reflexivity. If $j \leq \max(i, p)$ and $k \leq \max(j, p)$, then $k \leq \max(\max(i, p), p) = \max(i, p)$, so
+$(i, k) \in A_p$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds the masks of three-layer causal and prefix models from configurations and checks with NumPy
+that each $0/1$ mask matrix $\mathbf B$ satisfies $\mathbf B \mathbf B > 0$ only where $\mathbf B = 1$.
+:::
+::::
+:::
+
+The causal mask can be generated from a much smaller set of pairs. The fifth exercise shows that it is the reflexive and
+transitive closure of the pairs that link each position to the one before it.
+
+::: {#exr-dec-causal-closure}
+#### The causal mask as a closure
+
+Let $C = \{(i, i - 1) : 2 \leq i \leq n\}$. Show that the smallest reflexive and transitive set of pairs containing $C$ is
+$A_{\text{c}}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$A_{\text{c}}$ contains $C$ and is reflexive and transitive (@exr-dec-masks-transitive), so it contains the closure.
+Conversely, let $R$ be reflexive, transitive and contain $C$, and let $j \leq i$. If $j = i$, $(i, j) \in R$ by
+reflexivity. If $j < i$, the chain $(i, i - 1), (i - 1, i - 2), \dots, (j + 1, j)$ lies in $C \subseteq R$ and
+transitivity gives $(i, j) \in R$. So $A_{\text{c}} \subseteq R$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds the $0/1$ matrix of $C$ for $n = 6$ with NumPy, iterates $\mathbf B \leftarrow
+\min(1, \mathbf B + \mathbf B \mathbf B)$ from $\mathbf I + C$ and prints the result next to the mask read from a
+causal model built from a configuration.
+:::
+::::
+:::
+
+A prefix model must not be trained to predict tokens inside its own prefix. The sixth exercise finds exactly which
+next-token targets leak under $A_p$.
+
+::: {#exr-dec-prefix-leak}
+#### Which targets leak in a prefix model
+
+Under $A_p$ with $p \geq 2$, call the target $x_{t + 1}$ of position $t$ leaked if $t + 1 \in A_p(t)$. Show that exactly
+the targets of positions $t = 1, \dots, p - 1$ leak, so the loss of a prefix model is taken over $t \geq p$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$t + 1 \in A_p(t)$ means $t + 1 \leq \max(t, p)$. Since $t + 1 > t$, this holds if and only if $t + 1 \leq p$, that is
+$t \leq p - 1$. For $t \geq p$, $A_p(t) = \{1, \dots, t\}$, so position $t$ is causal and its target is not visible.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: trains a tiny prefix model from a configuration once with the loss on all positions and once on
+$t \geq p$, and prints the training loss on the prefix positions, which collapses towards zero in the first run.
+:::
+::::
+:::
+
+Bishop warns that without the mask a model would "cheat" by copying the next input. The seventh exercise builds such a
+cheating model explicitly.
+
+::: {#exr-dec-bidirectional-cheat}
+#### A bidirectional model that copies
+
+Let positions $1, \dots, n$ be encoded by one-hot vectors $\mathbf u_t \in \mathbb R^n$ and tokens by one-hot
+$\mathbf e_x \in \mathbb R^V$, and let $\mathbf h_t = (\mathbf e_{x_t}, \mathbf u_t) \in \mathbb R^{V + n}$. Build one
+bidirectional attention head and a linear output layer whose next-token loss on positions $1, \dots, n - 1$ tends to $0$
+as a scale parameter grows, for every input sequence.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $\mathbf S \in \mathbb R^{n \times n}$ be the shift with $\mathbf u_t^\top \mathbf S = \mathbf u_{t+1}^\top$ for
+$t < n$. Choose $\mathbf W^Q$ to map $\mathbf h_t$ to $c\, \mathbf S^\top \mathbf u_t = c\, \mathbf u_{t+1}$, $\mathbf W^K$
+to map $\mathbf h_j$ to $\mathbf u_j$, and $\mathbf W^V$ to map $\mathbf h_j$ to $\mathbf e_{x_j}$, with $d_k = n$ and
+the factor $\sqrt{d_k}$ absorbed in $c$. The score of query $t < n$ on key $j$ is $c$ if $j = t + 1$ and $0$ otherwise,
+so $\alpha_{t, t + 1} = e^c / (e^c + n - 1) \to 1$ as $c \to \infty$, and $\mathbf y_t \to \mathbf e_{x_{t + 1}}$. With
+output logits $c\, \mathbf y_t$, the probability of $x_{t+1}$ is at least
+$e^{c \alpha_{t,t+1}} / (e^{c \alpha_{t,t+1}} + (V - 1) e^{c(1 - \alpha_{t,t+1})})$, which tends to $1$, so each loss term
+$-\log p(x_{t + 1})$ tends to $0$. The model has learned nothing about language: at generation time position $t + 1$ is
+not yet available.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: trains a tiny bidirectional model and a tiny causal model from configurations with the next-token
+loss on the same text, and prints both training losses and the text each generates.
+:::
+::::
+:::
+
+The eighth exercise proves the claim of @exm-dec-encoder-decoder-as-prefix. It collects the pairs of all attention
+operations of one encoder layer and one decoder layer on the concatenated sequence.
+
+::: {#exr-dec-encoder-decoder-concatenation}
+#### The encoder-decoder pattern on the concatenation
+
+Place the source at positions $1, \dots, m$ and the target at $m + 1, \dots, m + n$. Let $E$ be the pairs used by encoder
+self-attention, $S$ those of decoder self-attention and $X$ those of cross-attention, all as pairs of positions in
+$[m + n]$. Show that $E \cup S \cup X = A_m$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$E = [m] \times [m]$. Decoder self-attention lets target $m + t$ read target $m + u$ for $u \leq t$, so
+$S = \{(m + t, m + u) : 1 \leq u \leq t \leq n\}$. Cross-attention lets every target read every source position, so
+$X = \{(m + t, j) : 1 \leq t \leq n,\ j \leq m\}$. For a source row $i \leq m$ the union gives $\{1, \dots, m\}$, which is
+$A_m(i)$ since $\max(i, m) = m$. For a target row $m + t$ it gives $\{1, \dots, m\} \cup \{m + 1, \dots, m + t\} =
+\{1, \dots, m + t\} = A_m(m + t)$. No other pairs occur.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the self-attention and cross-attention weights of a small encoder-decoder model on a source
+of four tokens and a target of three, and prints the union of their zero patterns on seven positions.
+:::
+::::
+:::
+
+Training corpora are usually packed: several documents are concatenated into one sequence so that no position is wasted
+on padding. The ninth exercise defines the mask that keeps the documents apart.
+
+::: {#exr-dec-document-mask}
+#### Packing documents
+
+Split $[n]$ into consecutive blocks $B_1, \dots, B_r$, one per document, and let $\beta(i)$ be the block of $i$. Show that
+$A_{\text{doc}} = \{(i, j) : j \leq i,\ \beta(j) = \beta(i)\}$ is a reflexive and transitive mask, and that
+$A_{\text{doc}}(i) = \{\min B_{\beta(i)}, \dots, i\}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$(i, i)$ satisfies both conditions, so every row set contains $i$, is nonempty, and $A_{\text{doc}}$ is a reflexive
+mask. If $j \leq i$, $k \leq j$, $\beta(j) = \beta(i)$ and $\beta(k) = \beta(j)$, then $k \leq i$ and
+$\beta(k) = \beta(i)$, so it is transitive. Since the blocks are intervals, the positions $j \leq i$ in the block of $i$
+are those from the first element of that block to $i$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a tiny causal model from a configuration, runs it on two packed documents with the
+document mask and on each document separately with positions restarted, and prints the largest difference of logits.
+:::
+::::
+:::
+
+The masks of this unit all contain the causal mask and are reflexive and transitive. The last exercise classifies every
+mask with these three properties, and finds the prefix masks among them.
+
+::: {#exr-dec-classify-masks}
+#### All transitive masks that contain the causal mask
+
+Show that a mask $A$ on $n$ positions is reflexive, transitive and contains $A_{\text{c}}$ if and only if
+$A(i) = \{1, \dots, r(i)\}$ for a map $r : [n] \to [n]$ with $r(i) \geq i$, $r$ nondecreasing and $r(r(i)) = r(i)$.
+Which $r$ gives $A_p$, and which gives a mask that is bidirectional within consecutive blocks and causal across them?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Suppose $A$ has the three properties. If $k \in A(i)$ and $j \leq k$, then $(k, j) \in A_{\text{c}} \subseteq A$ and
+transitivity gives $j \in A(i)$, so $A(i)$ is an initial segment $\{1, \dots, r(i)\}$ with $r(i) = \max A(i) \geq i$ by
+reflexivity. If $j \leq r(i)$, then $(i, j) \in A$ and transitivity gives $A(j) \subseteq A(i)$, so $r(j) \leq r(i)$.
+Taking $j \leq i$ shows that $r$ is nondecreasing, and taking $j = r(i)$ gives $r(r(i)) \leq r(i)$, while
+$r(r(i)) \geq r(i)$ holds because $r(k) \geq k$; so $r(r(i)) = r(i)$.
+
+Conversely, let $r$ have the three properties and $A(i) = \{1, \dots, r(i)\}$. Then $i \in A(i)$, and $A_{\text{c}}(i)
+= \{1, \dots, i\} \subseteq A(i)$. If $j \leq r(i)$ and $k \leq r(j)$, monotonicity gives $r(j) \leq r(r(i)) = r(i)$, so
+$k \leq r(i)$: $A$ is transitive.
+
+The prefix mask has $r(i) = \max(i, p)$, which is nondecreasing, at least $i$, and satisfies
+$\max(\max(i, p), p) = \max(i, p)$. For consecutive blocks with last elements $b_1 < b_2 < \dots < b_r = n$, the map
+$r(i) =$ the last element of the block of $i$ gives the block mask; a prefix mask is the case of one block
+$\{1, \dots, p\}$ followed by blocks of single positions.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: enumerates with NumPy all $0/1$ matrices on four positions that contain the causal mask, keeps the
+reflexive and transitive ones, and prints their maps $r$, which are the nondecreasing idempotent maps with $r(i) \geq i$.
+:::
+::::
+:::
+::::
+
+## The decoder-only language model
+
+A decoder-only model keeps the decoder of the original transformer and drops the encoder, and with it the cross-attention
+layer: "essentially, it's just the decoder part without the encoder" [@raschkaBuildLargeLanguage2025, Sec. 1.6]. Bishop
+describes it as a stack of masked transformer layers followed by a linear-softmax layer shared across positions
+[@bishop2024deeplearning, Sec. 12.3.1, Fig. 12.15], and Raschka builds the 124-million-parameter GPT-2 from token and
+position embeddings, twelve identical blocks, a final normalisation and a linear output head
+[@raschkaBuildLargeLanguage2025, Secs. 4.1, 4.5-4.6]. The definition fixes every one of these pieces, with the
+normalisation placed before each sub-layer as in GPT-2. The next section of this chapter compares that placement with the
+original one and replaces layer normalisation by cheaper variants.
+
+:::: {.statement-box}
+::: {#def-dec-decoder-only-model}
+#### Decoder-only language model
+
+Fix a vocabulary $\mathcal V = \{1, \dots, V\}$, a context length $n_{\text{ctx}}$, a width $d$, a number of heads $h$
+dividing $d$ (so $d_k = d/h$), a feed-forward width $d_{\text{ff}}$, a depth $D$ and an elementwise activation $\sigma$.
+A **decoder-only language model** has the parameters
+
+1. a **token embedding** $\mathbf W_E \in \mathbb R^{V \times d}$ and a **position embedding**
+   $\mathbf W_P \in \mathbb R^{n_{\text{ctx}} \times d}$, with rows $(\mathbf W_E)_x$ and $(\mathbf W_P)_t$;
+2. for each layer $l = 1, \dots, D$: the projections of a masked multi-head self-attention $\operatorname{MHA}^{(l)}$
+   (@def-dec-masked-attention), possibly with biases; a feed-forward network (@def-sup-feedforward-network)
+   $\operatorname{FFN}^{(l)}(\mathbf u) = \sigma(\mathbf u \mathbf W_1^{(l)} + \mathbf b_1^{(l)}) \mathbf W_2^{(l)} + \mathbf b_2^{(l)}$
+   with $\mathbf W_1^{(l)} \in \mathbb R^{d \times d_{\text{ff}}}$, $\mathbf W_2^{(l)} \in \mathbb R^{d_{\text{ff}} \times d}$;
+   and two layer normalisations $\operatorname{LN}_1^{(l)}, \operatorname{LN}_2^{(l)}$, each with a gain and a shift in
+   $\mathbb R^d$;
+3. a final layer normalisation $\operatorname{LN}_{\text{f}}$ and an **unembedding** $\mathbf W_U \in \mathbb R^{d \times V}$.
+   The embeddings are **tied** if $\mathbf W_U = \mathbf W_E^\top$.
+
+On tokens $x_{1:n} \in \mathcal V^n$ with $n \leq n_{\text{ctx}}$, it computes rows
+$\mathbf h_t^{(0)} = (\mathbf W_E)_{x_t} + (\mathbf W_P)_t$, then for $l = 1, \dots, D$
+$$
+\mathbf U^{(l)} = \mathbf H^{(l-1)} + \operatorname{MHA}^{(l)}_{A_{\text{c}}}\big(\operatorname{LN}_1^{(l)}(\mathbf H^{(l-1)})\big), \qquad
+\mathbf H^{(l)} = \mathbf U^{(l)} + \operatorname{FFN}^{(l)}\big(\operatorname{LN}_2^{(l)}(\mathbf U^{(l)})\big),
+$${#eq-dec-block}
+with the causal mask on $n$ positions and the normalisations and the feed-forward network applied to each row, and finally
+the **logits** $\mathbf z_t^\top = \operatorname{LN}_{\text{f}}(\mathbf h_t^{(D)})^\top \mathbf W_U \in \mathbb R^{1 \times V}$.
+Its **output distribution at position $t$** is $\operatorname{softmax}(\mathbf z_t)$, a distribution on $\mathcal V$ for
+the token at position $t + 1$.
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example is the configuration Raschka uses throughout his book. It fills in every dimension of the definition.
+
+::: {#exm-dec-gpt2-config}
+#### The configuration of GPT-2 small
+
+Raschka's `GPT_CONFIG_124M` has $V = 50\,257$, $n_{\text{ctx}} = 1024$, $d = 768$, $h = 12$ and $D = 12$
+[@raschkaBuildLargeLanguage2025, Sec. 4.1], so $d_k = 64$, and its feed-forward layer expands to
+$d_{\text{ff}} = 4d = 3072$ with the GELU activation [@raschkaBuildLargeLanguage2025, Sec. 4.3].
+:::
+
+Following the shapes through the forward pass is the quickest check of an implementation. Raschka prints the output shape
+for a batch of two four-token inputs.
+
+::: {#exm-dec-shapes}
+#### Shapes through the model
+
+For one input of $n = 4$ tokens, $\mathbf H^{(0)}, \dots, \mathbf H^{(12)} \in \mathbb R^{4 \times 768}$ and the logits form
+a $4 \times 50\,257$ matrix. For a batch of two inputs the output tensor has shape $2 \times 4 \times 50\,257$, as Raschka's
+model prints [@raschkaBuildLargeLanguage2025, Sec. 4.6]. Every block preserves the shape $n \times d$
+[@raschkaBuildLargeLanguage2025, Sec. 4.5].
+:::
+
+The token embedding is a lookup table, but it is also a linear map. The example writes it as one, which is how its gradient
+is computed.
+
+::: {#exm-dec-lookup}
+#### The embedding is a matrix product
+
+With $\mathbf e_x \in \mathbb R^V$ the one-hot vector of token $x$, $(\mathbf W_E)_x = \mathbf e_x^\top \mathbf W_E$. For a
+sequence, $\mathbf H^{(0)} = \mathbf X \mathbf W_E + (\mathbf W_P)_{1:n}$, where $\mathbf X \in \{0, 1\}^{n \times V}$ has
+the one-hot rows of the tokens. Implementations select rows instead of multiplying by a sparse matrix.
+:::
+
+Tying the embeddings makes the output layer reuse the input table. The original transformer and GPT-2 tie them, Raschka's
+own model does not.
+
+::: {#exm-dec-tied}
+#### Tied embeddings
+
+Vaswani et al. "share the same weight matrix between the two embedding layers and the pre-softmax linear transformation"
+[@vaswani2017attention, Sec. 3.4], and GPT-2 does the same [@raschkaBuildLargeLanguage2025, Sec. 4.6]. With
+$\mathbf W_U = \mathbf W_E^\top$ the logit of token $v$ at position $t$ is the dot product
+$z_{t, v} = \operatorname{LN}_{\text{f}}(\mathbf h_t^{(D)})^\top (\mathbf W_E)_v^\top$ of the final state with the
+embedding of $v$. Raschka keeps the two matrices separate, finding that this "results in better training and model
+performance" [@raschkaBuildLargeLanguage2025, Sec. 4.6].
+:::
+
+The block of the definition normalises before each sub-layer. The original transformer normalised after the residual
+addition, and the example writes both.
+
+::: {#exm-dec-pre-post-norm}
+#### Where the normalisation sits
+
+The original transformer computes $\operatorname{LayerNorm}(\mathbf x + \operatorname{Sublayer}(\mathbf x))$
+[@vaswani2017attention, Sec. 3.1], so the residual stream itself is normalised after every sub-layer. GPT-2 computes
+$\mathbf x + \operatorname{Sublayer}(\operatorname{LayerNorm}(\mathbf x))$, which Raschka calls Pre-LayerNorm
+[@raschkaBuildLargeLanguage2025, Sec. 4.5]; the residual stream is then never normalised except by
+$\operatorname{LN}_{\text{f}}$ at the end, which is why the definition has a final normalisation.
+:::
+
+The feed-forward network is where most of the parameters of a block sit. Both of the sources' choices of width and
+activation are instances of the definition.
+
+::: {#exm-dec-ffn}
+#### Two feed-forward networks
+
+The original transformer uses $\sigma = \operatorname{ReLU}$, $d = 512$ and $d_{\text{ff}} = 2048$
+[@vaswani2017attention, Sec. 3.3]; GPT-2 uses the GELU activation and $d_{\text{ff}} = 4d$
+[@raschkaBuildLargeLanguage2025, Sec. 4.3]. Both expand by a factor of four, the ratio the parameter count of this section
+assumes in its approximation.
+:::
+
+A model with no blocks at all is still a model in the sense of the definition. It shows what the blocks are for.
+
+::: {#exm-dec-zero-layers}
+#### Zero layers: a bigram model
+
+For $D = 0$, $\mathbf z_t^\top = \operatorname{LN}_{\text{f}}((\mathbf W_E)_{x_t} + (\mathbf W_P)_t)^\top \mathbf W_U$
+depends only on the token $x_t$ and its position. Without the position embedding it is a bigram model
+$p(x_{t+1} \mid x_t)$ [@bishop2024deeplearning, Sec. 12.2.4]: everything a decoder-only model knows about the tokens before
+$x_t$ enters through attention.
+:::
+
+The position embedding has $n_{\text{ctx}}$ rows, so the model accepts at most $n_{\text{ctx}}$ tokens. The example
+collects the context lengths of the three GPT generations.
+
+::: {#exm-dec-context-limit}
+#### The context length
+
+Generation can be repeated "to generate sequences up to a maximum length determined by the number of inputs to the
+transformer" [@bishop2024deeplearning, Sec. 12.3.1]. GPT-1, GPT-2 and GPT-3 have context lengths $512$, $1024$ and
+$2048$ [@kamathLargeLanguageModels2024, Table 2.3]. Longer texts are processed in windows of at most $n_{\text{ctx}}$
+tokens; the last section of this chapter studies how to extend the context.
+:::
+
+Generation uses only the logits of the last position. The example traces Raschka's illustration of the loop.
+
+::: {#exm-dec-generation-loop}
+#### The generation loop
+
+Starting from "Hello, I am", the model computes $\operatorname{softmax}(\mathbf z_n)$ at the last position, a token is
+chosen and appended, and the longer sequence is fed back; after six iterations the text reads "Hello, I am a model ready to
+help." [@raschkaBuildLargeLanguage2025, Sec. 4.7]. Each iteration as described is a full forward pass, and the logits of
+positions $1, \dots, n - 1$ are computed and discarded.
+:::
+
+The GPT generations instantiate the definition with growing dimensions. Kamath's table lists them, and GPT-1 already used
+learned position embeddings.
+
+::: {#exm-dec-gpt-family}
+#### GPT-1, GPT-2 and GPT-3
+
+GPT-1 has $D = 12$, $d = 768$; GPT-2 (its largest version) $D = 48$, $d = 1600$; GPT-3 $D = 96$, $d = 12\,288$, with
+$117$ million, $1.5$ billion and $175$ billion parameters [@kamathLargeLanguageModels2024, Table 2.3]. GPT-1 follows the
+original decoder "except for utilizing learnable positional embeddings instead of the fixed positional embeddings"
+[@kamathLargeLanguageModels2024, Sec. 2.6.3.2], that is, a matrix $\mathbf W_P$ in place of
+@def-sup-sinusoidal-positional-encoding.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise is a direct check of the definition. It lists every parameter tensor of a concrete model with its shape.
+
+::: {#exr-dec-gpt2-shapes}
+#### Every tensor of GPT-2 small
+
+List the parameter tensors of the model of @exm-dec-gpt2-config with tied embeddings and biases in every linear layer
+except the unembedding, with their shapes.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mathbf W_E$: $50\,257 \times 768$; $\mathbf W_P$: $1024 \times 768$. In each of the $12$ layers: the query, key and value
+projections of the $12$ heads, which stacked form three $768 \times 768$ matrices, with three bias vectors of length $768$;
+$\mathbf W_O$: $768 \times 768$ with a bias of length $768$; $\mathbf W_1$: $768 \times 3072$ with $\mathbf b_1$ of length
+$3072$; $\mathbf W_2$: $3072 \times 768$ with $\mathbf b_2$ of length $768$; two gains and two shifts of length $768$.
+Finally the gain and shift of $\operatorname{LN}_{\text{f}}$, of length $768$. $\mathbf W_U = \mathbf W_E^\top$ adds no
+tensor.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the architecture summary of the cached GPT-2 model, one line per parameter tensor with its
+shape.
+:::
+::::
+:::
+
+The second exercise checks that the heads fit together. It is the shape bookkeeping behind
+@def-sup-multi-head-attention.
+
+::: {#exr-dec-head-shapes}
+#### Heads and widths
+
+Show that with $d_k = d_v = d/h$ the concatenation of the $h$ head outputs is $n \times d$ and the projections stack into
+$d \times d$ matrices. Give the numbers for $d = 768$, $h = 12$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Each head maps $\mathbf H \in \mathbb R^{n \times d}$ to $\mathbf H \mathbf W_i^V$-weighted sums in $\mathbb R^{n \times d_v}$,
+so the concatenation has $h d_v = d$ columns. The $h$ matrices $\mathbf W_i^Q \in \mathbb R^{d \times d_k}$ placed side by
+side form a $d \times h d_k = d \times d$ matrix, and likewise for keys and values; $\mathbf W_O$ is
+$h d_v \times d = d \times d$. For GPT-2 small, $d_k = 768 / 12 = 64$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the per-head attention outputs of the cached GPT-2 model on a short input and prints their
+shapes and the shape of their concatenation.
+:::
+::::
+:::
+
+The third exercise shows that the final normalisation forgets the scale of the residual stream. It is a property of layer
+normalisation that the next section of the chapter uses again.
+
+::: {#exr-dec-ln-scale}
+#### Layer normalisation forgets the scale
+
+Ignoring the constant $\varepsilon$, show that $\operatorname{LN}(c\, \mathbf u) = \operatorname{LN}(\mathbf u)$ for every
+$c > 0$ and every $\mathbf u$ that is not constant, and conclude that the logits do not change when $\mathbf h_t^{(D)}$ is
+multiplied by $c$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The mean and standard deviation of the coordinates of $c\, \mathbf u$ are $c \mu$ and $c \sigma_u$, with $\sigma_u > 0$
+because $\mathbf u$ is not constant. So $(c\, \mathbf u - c \mu) / (c \sigma_u) = (\mathbf u - \mu) / \sigma_u$, and the gain
+and shift act identically afterwards. Since $\mathbf z_t^\top = \operatorname{LN}_{\text{f}}(\mathbf h_t^{(D)})^\top \mathbf W_U$,
+the logits are unchanged.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the last hidden state and the logits of the cached GPT-2 model at one position, applies the
+final normalisation to the state and to twice the state with NumPy, and prints the difference of the resulting logits.
+:::
+::::
+:::
+
+The fourth exercise unrolls the residual connections. It shows that the final state is the embedding plus the sum of
+everything the sub-layers write.
+
+::: {#exr-dec-residual-unrolled}
+#### The residual stream as a sum
+
+Let $\mathbf a_t^{(l)}$ be row $t$ of the attention term and $\mathbf f_t^{(l)}$ row $t$ of the feed-forward term in
+@eq-dec-block. Show that $\mathbf h_t^{(D)} = \mathbf h_t^{(0)} + \sum_{l=1}^D (\mathbf a_t^{(l)} + \mathbf f_t^{(l)})$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+@eq-dec-block gives $\mathbf h_t^{(l)} = \mathbf h_t^{(l-1)} + \mathbf a_t^{(l)} + \mathbf f_t^{(l)}$ for every $l$. Summing
+over $l = 1, \dots, D$, the intermediate states cancel: $\mathbf h_t^{(D)} - \mathbf h_t^{(0)} =
+\sum_{l=1}^D (\mathbf h_t^{(l)} - \mathbf h_t^{(l-1)}) = \sum_{l=1}^D (\mathbf a_t^{(l)} + \mathbf f_t^{(l)})$. Each
+sub-layer reads a normalised copy of the stream and adds its output to it, which is why the stream is often called the
+residual stream.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the hidden states of SmolLM2-135M after every layer at one position and prints the norm of
+the difference between the last state and the first state plus the sum of the layer increments.
+:::
+::::
+:::
+
+The fifth exercise counts the work of the generation loop of @exm-dec-generation-loop. It measures the waste that the
+theorem of the next unit will remove.
+
+::: {#exr-dec-generation-cost}
+#### The cost of naive generation
+
+A prompt of $n_0$ tokens is extended by $k$ tokens, each by a full forward pass on the current sequence. How many positions
+are processed in total? Evaluate for $n_0 = k = 100$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The $j$-th pass, $j = 0, \dots, k - 1$, processes $n_0 + j$ positions, so the total is
+$\sum_{j=0}^{k-1} (n_0 + j) = k n_0 + k(k - 1)/2$. For $n_0 = k = 100$ that is $10\,000 + 4950 = 14\,950$ positions to
+produce $100$ tokens.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #12, #23, #48, #49: generates $100$ tokens from a $100$-token prompt with SmolLM2-135M with and without
+the key-value cache and prints the number of positions processed reported for each run.
+:::
+::::
+:::
+
+The sixth exercise prepares training data. Text is cut into windows whose inputs and targets are shifted by one position.
+
+::: {#exr-dec-windows}
+#### Training windows
+
+A corpus $x_1, \dots, x_T$ with $T - 1 = W n_{\text{ctx}}$ is cut into the windows $x_{(w-1) n_{\text{ctx}} + 1 : w n_{\text{ctx}} + 1}$,
+$w = 1, \dots, W$, of $n_{\text{ctx}} + 1$ tokens each. Each window gives the inputs of its first $n_{\text{ctx}}$ tokens and
+the targets of its last $n_{\text{ctx}}$. Show that every token except $x_1$ is a target exactly once.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Window $w$ has targets $x_s$ for $s = (w-1) n_{\text{ctx}} + 2, \dots, w n_{\text{ctx}} + 1$. These index sets for
+$w = 1, \dots, W$ are consecutive, disjoint intervals whose union is $\{2, \dots, W n_{\text{ctx}} + 1\} = \{2, \dots, T\}$.
+Consecutive windows share one token, the last of window $w$ and the first of window $w + 1$, which is a target of the first
+and an input of the second.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: cuts a short text into windows with the data preparation used to train small models from
+configurations and prints, for every token index, how many times it is a target.
+:::
+::::
+:::
+
+When a generated text grows beyond $n_{\text{ctx}}$ tokens, the model sees only the last $n_{\text{ctx}}$ of them. The
+seventh exercise identifies the resulting random process.
+
+::: {#exr-dec-markov-order}
+#### Generation as a Markov chain
+
+Generation continues past $n_{\text{ctx}}$ tokens by feeding the last $n_{\text{ctx}}$ tokens at positions
+$1, \dots, n_{\text{ctx}}$ and sampling from the distribution at the last position. Show that the generated tokens form a
+time-homogeneous Markov chain of order $n_{\text{ctx}}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $s \geq n_{\text{ctx}}$. The token $x_{s+1}$ is drawn from $\operatorname{softmax}(\mathbf z_{n_{\text{ctx}}})$ computed
+on the input $(x_{s - n_{\text{ctx}} + 1}, \dots, x_s)$ placed at positions $1, \dots, n_{\text{ctx}}$. This distribution is
+a fixed function $K$ of those $n_{\text{ctx}}$ tokens, the same function for every $s$, so
+$P(x_{s+1} \mid x_{1:s}) = K(x_{s+1} \mid x_{s - n_{\text{ctx}} + 1 : s})$: the conditional law depends only on the last
+$n_{\text{ctx}}$ tokens and not on $s$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #12, #48, #49: generates a continuation longer than a small context window with a seeded sampler, once
+from the full history and once from only its last window, and prints whether the next-token probabilities agree.
+:::
+::::
+:::
+
+The eighth exercise asks which parameters a training step can change. Untied and tied embeddings behave differently.
+
+::: {#exr-dec-embedding-gradient}
+#### Which embedding rows get a gradient
+
+With untied embeddings, show that the gradient of the loss on one sequence with respect to $\mathbf W_E$ is zero outside the
+rows of the tokens that occur in the sequence. With tied embeddings, show that every row can receive a gradient.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Untied, $\mathbf W_E$ enters only through $\mathbf H^{(0)} = \mathbf X \mathbf W_E + (\mathbf W_P)_{1:n}$
+(@exm-dec-lookup). For a loss $L$, $\partial L / \partial \mathbf W_E = \mathbf X^\top \partial L / \partial \mathbf H^{(0)}$,
+and row $v$ of $\mathbf X^\top \mathbf G$ is the sum of the rows $t$ of $\mathbf G$ with $x_t = v$, which is empty, hence
+zero, for a token $v$ absent from the sequence.
+
+Tied, $\mathbf W_E$ also enters through $\mathbf W_U = \mathbf W_E^\top$. With $\mathbf g_t = \operatorname{LN}_{\text{f}}(\mathbf h_t^{(D)})$
+and the loss term $-\log \operatorname{softmax}(\mathbf z_t)_{x_{t+1}}$, the derivative with respect to $z_{t,v}$ is
+$p_{t,v} - [v = x_{t+1}]$, and with respect to column $v$ of $\mathbf W_U$ it is $(p_{t,v} - [v = x_{t+1}])\, \mathbf g_t$.
+Since the softmax gives every $p_{t,v} > 0$, this is nonzero for every $v$ whenever $\mathbf g_t \neq \mathbf 0$, so every
+row of $\mathbf W_E$ receives a gradient.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: trains two tiny models from configurations, one tied and one untied, for one step on a sentence and
+prints the number of token-embedding rows that changed in each.
+:::
+::::
+:::
+
+A zero-layer model with tied embeddings has a striking default. The ninth exercise proves that it prefers to repeat the
+current token.
+
+::: {#exr-dec-tied-repeat}
+#### A tied zero-layer model repeats
+
+Let $D = 0$, $\mathbf W_P = \mathbf 0$, replace $\operatorname{LN}_{\text{f}}$ by the identity and tie the embeddings.
+Show that if all rows of $\mathbf W_E$ have the same norm, the most probable next token is the current token, uniquely if
+no two rows are equal.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Write $\mathbf e_v = (\mathbf W_E)_v^\top$ and $\rho$ for the common norm. Then $z_{t, v} = \mathbf e_{x_t}^\top \mathbf e_v$,
+and by the Cauchy-Schwarz inequality $\mathbf e_{x_t}^\top \mathbf e_v \leq \rho^2 = z_{t, x_t}$, with equality only if
+$\mathbf e_v = \mathbf e_{x_t}$. The softmax is increasing in each logit, so $x_t$ is a most probable next token, and the
+unique one when the rows are distinct. A real model must use its layers, or a non-identity normalisation, to move away from
+this default.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a zero-layer tied model from a configuration with unit-norm embedding rows and prints, for
+ten input tokens, the most probable next token.
+:::
+::::
+:::
+
+The last exercise asks what a zero-layer model can represent. With enough width it is any bigram model; with less, the
+rank of its logit matrix is bounded by the width.
+
+::: {#exr-dec-bigram-representable}
+#### Bigrams and the width
+
+Let $D = 0$, $\mathbf W_P = \mathbf 0$, replace $\operatorname{LN}_{\text{f}}$ by the identity and keep the embeddings
+untied. Show that if $d \geq V$, every bigram table $P(v \mid u) > 0$ is represented exactly. Show that in general the
+$V \times V$ logit matrix $\mathbf L$ with rows $\mathbf z^\top$ for each input token has rank at most $d$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The logits for input token $u$ are $(\mathbf W_E)_u \mathbf W_U$, so $\mathbf L = \mathbf W_E \mathbf W_U$. If $d \geq V$,
+take $\mathbf W_E = [\mathbf I_V \ \mathbf 0] \in \mathbb R^{V \times d}$ and let $\mathbf W_U \in \mathbb R^{d \times V}$
+have the rows $(\log P(v \mid u))_v$ for $u = 1, \dots, V$ followed by zeros. Then $\mathbf L_{uv} = \log P(v \mid u)$ and
+$\operatorname{softmax}(\mathbf L_{u,:})_v = P(v \mid u) / \sum_{v'} P(v' \mid u) = P(v \mid u)$. In general
+$\operatorname{rank}(\mathbf W_E \mathbf W_U) \leq \min(\operatorname{rank} \mathbf W_E, \operatorname{rank} \mathbf W_U) \leq d$.
+Since a row may be shifted by a constant without changing its softmax, a table is representable only if some matrix
+$\log P(v \mid u) + c_u$ has rank at most $d$, a real restriction when $d$ is much smaller than $V$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: trains zero-layer models of widths $2$, $4$ and $8$ from configurations on a corpus over a
+vocabulary of eight symbols and prints each final loss next to the entropy of the bigram table.
+:::
+::::
+:::
+::::
+
+## What the causal mask guarantees
+
+The decoder-only model is trained on whole sequences: "we can achieve much greater efficiency by processing an entire
+sequence at once so that each token acts both as a target value for the sequence of previous tokens and as an input value
+for subsequent tokens" [@bishop2024deeplearning, Sec. 12.3.1]. Three claims are hidden in that sentence. The output at a
+position must not depend on later tokens, even through many layers; the output at position $t$ must be the same whether
+the sequence stops at $t$ or continues; and the product of the outputs must be a probability distribution over sequences,
+the autoregressive factorisation $p(x_1, \dots, x_n) = \prod_t p(x_t \mid x_1, \dots, x_{t-1})$
+[@bishop2024deeplearning, Eq. 12.31]. The theorem proves all three. For masks $A$ and $B$ on $n$ positions write
+$(A \circ B)(i) = \bigcup_{j \in A(i)} B(j)$, $A^1 = A$ and $A^{l+1} = A \circ A^l$; a mask is **transitive** if
+$(i, j), (j, k) \in A$ imply $(i, k) \in A$.
+
+:::: {.statement-box}
+::: {#thm-dec-causal-structure}
+#### What the causal mask guarantees
+
+1. **Dependency.** Let $A$ be a reflexive mask on $n$ positions, and consider a model as in @def-dec-decoder-only-model
+   whose self-attention layers all use $A$ in place of $A_{\text{c}}$. Then, for fixed $n$, the logits $\mathbf z_i$ are
+   a function of the tokens $x_j$ with $j \in A^D(i)$ alone. If $A$ is also transitive, $A^l = A$ for every $l \geq 1$.
+2. **Prefix invariance.** For a decoder-only model and $1 \leq t \leq n \leq n_{\text{ctx}}$, the logits $\mathbf z_t$
+   computed on $x_{1:n}$ equal those computed on $x_{1:t}$. Hence the output distribution at position $t$ is a function
+   of $x_{\leq t}$ alone, written $p_{\boldsymbol\theta}(\cdot \mid x_{\leq t})$, and one forward pass on $x_{1:n}$
+   yields the $n$ distributions that $n$ separate passes on $x_{1:1}, \dots, x_{1:n}$ yield.
+3. **Factorisation.** For $2 \leq n \leq n_{\text{ctx}}$ and every first token $x_1$,
+   $$
+   q_{\boldsymbol\theta}(x_{2:n} \mid x_1) = \prod_{t=1}^{n-1} p_{\boldsymbol\theta}(x_{t+1} \mid x_{\leq t})
+   $${#eq-dec-factorisation}
+   is a probability distribution on $\mathcal V^{n-1}$, and the next-token objective of
+   @def-sup-language-modeling-objective on $x_{1:n}$ equals $-\log q_{\boldsymbol\theta}(x_{2:n} \mid x_1)$.
+:::
+
+::::
+
+The proof uses one notion. Call a map $F$ from $n$-row matrices to $n$-row matrices **$B$-local**, for a set of pairs
+$B \subseteq [n] \times [n]$, if for every $i$ there is a function $f_i$ with $F(\mathbf H)_i = f_i\big((\mathbf h_j)_{j \in B(i)}\big)$:
+row $i$ of the output is computed from the rows in $B(i)$ alone. Write $\Delta = \{(i, i) : i \in [n]\}$. Four facts follow
+directly from this definition. First, a map that acts on each row separately, possibly differently at different positions,
+is $\Delta$-local; layer normalisation, the feed-forward network, adding $(\mathbf W_P)_t$ and multiplying by $\mathbf W_U$
+are of this kind. Second, if $F$ is $B$-local and $B \subseteq B'$, then $F$ is $B'$-local, and if $G$ is $C$-local, then
+$F + G$ is $(B \cup C)$-local. Third, if $F$ is $B$-local and $G$ is $C$-local, then $G \circ F$ is $(C \circ B)$-local,
+because $G(F(\mathbf H))_i = g_i\big((f_j((\mathbf h_k)_{k \in B(j)}))_{j \in C(i)}\big)$ uses the rows $\mathbf h_k$ with
+$k \in \bigcup_{j \in C(i)} B(j)$ only. Fourth, $\operatorname{MHA}_A$ is $A$-local when $A$ is reflexive: in each head,
+row $i$ is $\sum_{j \in A(i)} \alpha_{ij} \mathbf v_j$, where $\mathbf v_j$ and $\mathbf k_j$ are computed from
+$\mathbf h_j$, $j \in A(i)$, and $\mathbf q_i$ from $\mathbf h_i$ with $i \in A(i)$; concatenation and $\mathbf W_O$ act
+on each row.
+
+*Part 1.* By the first and fourth facts and the third, $\operatorname{MHA}^{(l)}_A \circ \operatorname{LN}_1^{(l)}$ is
+$(A \circ \Delta) = A$-local, and $\mathbf H \mapsto \mathbf H$ is $\Delta$-local, so by the second fact the map
+$\mathbf H^{(l-1)} \mapsto \mathbf U^{(l)}$ of @eq-dec-block is $(\Delta \cup A) = A$-local, using reflexivity. The map
+$\mathbf U^{(l)} \mapsto \mathbf H^{(l)}$ is $\Delta$-local, so one block is $(\Delta \circ A) = A$-local. If the first
+$l$ blocks form an $A^l$-local map, then by the third fact the first $l + 1$ form an $(A \circ A^l) = A^{l+1}$-local map;
+so the stack is $A^D$-local. Row $j$ of $\mathbf H^{(0)}$ depends on $x_j$ alone, and $\mathbf z_i$ is a row-wise function
+of $\mathbf h_i^{(D)}$, which proves the dependency claim. If $A$ is transitive, $A \circ A \subseteq A$: an element of
+$(A \circ A)(i)$ is a $k$ with $(i, j), (j, k) \in A$ for some $j$, hence $(i, k) \in A$. Reflexivity gives
+$A \subseteq A \circ A$ by taking $j = i$. So $A^2 = A$, and by induction $A^{l+1} = A \circ A^l = A \circ A = A$.
+
+*Part 2.* Let $\mathbf H^{(l)}$ be the states on $x_{1:n}$ and $\mathbf G^{(l)}$ those on $x_{1:t}$; we show by induction
+on $l$ that their rows $i \leq t$ agree. For $l = 0$ both rows are $(\mathbf W_E)_{x_i} + (\mathbf W_P)_i$. Suppose the rows
+$i \leq t$ of $\mathbf H^{(l-1)}$ and $\mathbf G^{(l-1)}$ agree. Layer normalisation acts on each row, so the rows $i \leq t$
+of $\operatorname{LN}_1^{(l)}(\mathbf H^{(l-1)})$ and $\operatorname{LN}_1^{(l)}(\mathbf G^{(l-1)})$ agree. In each head and
+for $i \leq t$, the causal row set of $i$ is $\{1, \dots, i\}$ both on $n$ and on $t$ positions; the scores $s_{ij}$ and
+values $\mathbf v_j$, $j \leq i$, are computed from rows with indices at most $i \leq t$, which agree; so the weights
+$\alpha_{ij}$ and the outputs agree. Concatenation, $\mathbf W_O$, the residual addition, $\operatorname{LN}_2^{(l)}$ and
+the feed-forward network act on each row, so the rows $i \leq t$ of $\mathbf H^{(l)}$ and $\mathbf G^{(l)}$ agree. For
+$l = D$ and $i = t$ this gives equal final states and, after $\operatorname{LN}_{\text{f}}$ and $\mathbf W_U$, equal logits
+$\mathbf z_t$. Define $p_{\boldsymbol\theta}(\cdot \mid x_{\leq t})$ as the output distribution at position $t$ on
+$x_{1:t}$; by what was just shown it is the output distribution at position $t$ on every $x_{1:n}$ that extends $x_{1:t}$,
+so position $t$ of a single pass on $x_{1:n}$ computes it for every $t \leq n$.
+
+*Part 3.* Every factor of @eq-dec-factorisation is a softmax value, hence positive. We show
+$\sum_{x_{2:n}} q_{\boldsymbol\theta}(x_{2:n} \mid x_1) = 1$ by induction on $n$. For $n = 2$ the sum is
+$\sum_{x_2} p_{\boldsymbol\theta}(x_2 \mid x_1) = 1$, a softmax summed over $\mathcal V$. For $n + 1 \leq n_{\text{ctx}}$,
+by Part 2 the factors with $t \leq n - 1$ depend on $x_{\leq t}$, not on $x_{n+1}$, so
+$$
+\sum_{x_{2:n+1}} q_{\boldsymbol\theta}(x_{2:n+1} \mid x_1)
+= \sum_{x_{2:n}} \Big(\prod_{t=1}^{n-1} p_{\boldsymbol\theta}(x_{t+1} \mid x_{\leq t})\Big) \sum_{x_{n+1}} p_{\boldsymbol\theta}(x_{n+1} \mid x_{\leq n})
+= \sum_{x_{2:n}} q_{\boldsymbol\theta}(x_{2:n} \mid x_1) = 1 .
+$$
+Finally, the objective of @def-sup-language-modeling-objective with $T = n$ is
+$-\sum_{t=1}^{n-1} \log p_{\boldsymbol\theta}(x_{t+1} \mid x_{\leq t}) = -\log q_{\boldsymbol\theta}(x_{2:n} \mid x_1)$,
+and by Part 2 all of its terms come from one forward pass. $\square$
+
+Bishop states the shift-and-mask construction and its efficiency, and Vaswani et al. state that masking "ensures that the
+predictions for position $i$ can depend only on the known outputs at positions less than $i$" [@vaswani2017attention,
+Sec. 3.1]; the proof above, which neither source gives, completes these statements. The same argument covers training with
+dropout on the attention weights [@raschkaBuildLargeLanguage2025, Sec. 3.5.2]: dropping a weight sets it to zero, which can
+only shrink the set of positions a row reads.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The smallest case of the factorisation has two tokens. It reduces to the fact that a softmax sums to one.
+
+::: {#exm-dec-factorisation-two}
+#### Two tokens
+
+For $n = 2$, $q_{\boldsymbol\theta}(x_2 \mid x_1) = p_{\boldsymbol\theta}(x_2 \mid x_1)$ is the output distribution at
+position $1$, a softmax over $\mathcal V$, so it sums to $1$. The first position reads only itself
+(@exr-dec-first-position), so this distribution depends on $x_1$ alone.
+:::
+
+The loss of a sequence is a sum of per-position cross-entropies, and the theorem says it is also the negative
+log-probability of the whole sequence. Small numbers make the identity visible.
+
+::: {#exm-dec-loss-numbers}
+#### A sequence loss in numbers
+
+Suppose a model gives the three observed next tokens of a four-token sequence the probabilities $0.5$, $0.25$ and $0.8$.
+The per-position losses are $\log 2 \approx 0.693$, $\log 4 \approx 1.386$ and $\log 1.25 \approx 0.223$, which sum to
+$2.303 = -\log 0.1$, and $q_{\boldsymbol\theta}(x_{2:4} \mid x_1) = 0.5 \times 0.25 \times 0.8 = 0.1$.
+:::
+
+Bishop's sentence about the river bank shows how many targets one pass yields. Every token after the start token is a
+target.
+
+::: {#exm-dec-river-bank-targets}
+#### One pass, eleven targets
+
+The input "$\langle\text{start}\rangle$ I swam across the river to get to the other bank" has $12$ tokens, counting the
+full stop as part of "bank" for simplicity. One forward pass gives $11$ output distributions, and by Part 2 the one at
+position $3$ is exactly what a pass on "$\langle\text{start}\rangle$ I swam" alone would give
+[@bishop2024deeplearning, Sec. 12.3.1].
+:::
+
+Part 1 also covers masks that are not transitive. The example uses a mask that lets each position read only itself and its
+predecessor, and the dependency then grows with depth.
+
+::: {#exm-dec-chain-mask-growth}
+#### A mask whose reach grows with depth
+
+Let $A(i) = \{i - 1, i\} \cap [n]$. Then $A^2(i) = \{i - 2, i - 1, i\} \cap [n]$ and in general $A^l(i) =
+\{\max(1, i - l), \dots, i\}$, so after $D$ layers position $i$ can depend on the last $D + 1$ tokens. This mask is
+reflexive but not transitive; the masks of a later section of this chapter that restrict attention to a window behave the
+same way.
+:::
+
+Without the causal mask, the products of Part 3 need not sum to one. A toy model that reads the next token shows how badly
+they can fail.
+
+::: {#exm-dec-bidirectional-not-normalised}
+#### A bidirectional model is not a factorisation
+
+Let $\mathcal V = \{a, b\}$, $n = 2$, and let a bidirectional model give, at position $1$, probability $0.9$ to whatever
+token actually stands at position $2$. The would-be product $\tilde q(x_2 \mid x_1) = \tilde p(x_2 \mid x_1, x_2) = 0.9$
+for both values of $x_2$, so $\sum_{x_2} \tilde q = 1.8$. The model's outputs are not the conditionals of any joint
+distribution, and its loss is not a log-likelihood.
+:::
+
+A prefix language model satisfies an analogue of the theorem from position $p$ on. Its row sets there are causal.
+
+::: {#exm-dec-prefix-factorisation}
+#### The factorisation of a prefix model
+
+Under $A_p$, which is reflexive and transitive (@exr-dec-masks-transitive), Part 1 says that $\mathbf z_t$ depends on
+$x_j$ for $j \leq \max(t, p)$. For $t \geq p$ that is $x_{\leq t}$, so the products
+$\prod_{t=p}^{n-1} p(x_{t+1} \mid x_{\leq t})$ factorise a distribution over continuations of a given prefix $x_{1:p}$; the
+positions $t < p$ read their own targets (@exr-dec-prefix-leak) and carry no loss.
+:::
+
+Part 2 is also what makes generation cheap. Bishop observes that "much of the computation can be recycled when processing a
+new token".
+
+::: {#exm-dec-recycling}
+#### Recycling earlier positions
+
+By Part 2, appending $x_{n+1}$ leaves the states $\mathbf h_i^{(l)}$, $i \leq n$, of every layer unchanged
+[@bishop2024deeplearning, Sec. 12.3.1]. Only the new row has to be computed, and it needs the keys and values of the
+earlier rows, which can be stored. For a prompt of $100$ tokens and $100$ generated tokens this processes
+$100 + 99 = 199$ rows instead of the $14\,950$ of @exr-dec-generation-cost. The chapter on inference makes this key-value
+cache precise.
+:::
+
+Padding interacts with the theorem through the positions. Right padding is harmless by Part 2, left padding is not.
+
+::: {#exm-dec-padding-positions}
+#### Right and left padding again
+
+With right padding the real tokens occupy positions $1, \dots, t$ and Part 2 says their logits are those of the unpadded
+sequence, whatever the pads are (@exm-dec-right-padding). With left padding the real tokens move to positions
+$n - t + 1, \dots, n$, so they receive different rows of $\mathbf W_P$, and without a pad mask they also read the pads; the
+logits change on both counts.
+:::
+
+At generation time the prefix is the model's own output rather than data. The theorem shows that sampling token by token
+nevertheless draws exactly from $q_{\boldsymbol\theta}$.
+
+::: {#exm-dec-ancestral-sampling}
+#### Sampling one token at a time is exact
+
+Draw $x_2 \sim p_{\boldsymbol\theta}(\cdot \mid x_1)$, then $x_3 \sim p_{\boldsymbol\theta}(\cdot \mid x_{\leq 2})$, and so
+on. The probability of producing $x_{2:n}$ is the product of the conditionals, which is $q_{\boldsymbol\theta}(x_{2:n} \mid x_1)$,
+so the sequence is an exact sample of the model's distribution. The mismatch Bishop notes, that "the model can drift away
+from the distribution of sequences seen during training" [@bishop2024deeplearning, Sec. 12.3.2], is a mismatch between
+$q_{\boldsymbol\theta}$ and the data, not an error of the sampler.
+:::
+
+The theorem also applies to the decoder of an encoder-decoder model. The source is then part of every condition.
+
+::: {#exm-dec-encoder-decoder-factorisation}
+#### Conditioning on a source
+
+In an encoder-decoder model, by @exm-dec-encoder-decoder-as-prefix and the locality argument of Part 1 applied on the
+concatenation, the output at
+target position $t$ depends on the whole source $s_{1:m}$ and on $y_{\leq t}$. Replacing $x_1$ by the source and a start
+token, Part 3 shows that $\prod_t p(y_{t+1} \mid s_{1:m}, y_{\leq t})$ is a distribution over targets for each source,
+which is the conditional model of translation that Vaswani et al. train [@vaswani2017attention, Sec. 3].
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks the transitivity claim of Part 1 directly for the causal mask. It computes the composition
+without appealing to the general argument.
+
+::: {#exr-dec-causal-idempotent}
+#### Composing the causal mask with itself
+
+Compute $(A_{\text{c}} \circ A_{\text{c}})(i)$ from the definition and show that it equals $A_{\text{c}}(i)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$(A_{\text{c}} \circ A_{\text{c}})(i) = \bigcup_{j \leq i} \{1, \dots, j\} = \{1, \dots, i\}$, since the sets are nested and
+the largest, for $j = i$, is $\{1, \dots, i\}$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the attention weights of two consecutive layers of SmolLM2-135M on six tokens and prints the
+zero pattern of their product, which is again lower triangular.
+:::
+::::
+:::
+
+The second exercise proves the formula of @exm-dec-chain-mask-growth. It is an induction on the number of layers.
+
+::: {#exr-dec-chain-mask-proof}
+#### The reach of the chain mask
+
+For $A(i) = \{i - 1, i\} \cap [n]$ prove $A^l(i) = \{\max(1, i - l), \dots, i\}$ for $l \geq 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For $l = 1$ this is the definition. If it holds for $l$, then
+$A^{l+1}(i) = \bigcup_{j \in A(i)} A^l(j) = A^l(i) \cup A^l(i - 1)$ (the second term only for $i \geq 2$)
+$= \{\max(1, i - l), \dots, i\} \cup \{\max(1, i - 1 - l), \dots, i - 1\} = \{\max(1, i - l - 1), \dots, i\}$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a three-layer model with a window of two positions from a configuration, changes one input
+token at a time and prints which output positions change, a band of width four.
+:::
+::::
+:::
+
+The third exercise verifies Part 3 by hand for three tokens. Writing out the double sum shows where Part 2 is needed.
+
+::: {#exr-dec-three-tokens}
+#### Three tokens sum to one
+
+Show directly that $\sum_{x_2, x_3} p_{\boldsymbol\theta}(x_2 \mid x_1) p_{\boldsymbol\theta}(x_3 \mid x_1, x_2) = 1$, and
+say which step fails if the first factor depended on $x_3$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Sum over $x_3$ first: since the first factor does not involve $x_3$, the sum is
+$\sum_{x_2} p_{\boldsymbol\theta}(x_2 \mid x_1) \sum_{x_3} p_{\boldsymbol\theta}(x_3 \mid x_1, x_2) =
+\sum_{x_2} p_{\boldsymbol\theta}(x_2 \mid x_1) \cdot 1 = 1$. If the first factor depended on $x_3$, it could not be taken out
+of the inner sum, and @exm-dec-bidirectional-not-normalised shows the total can then differ from $1$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the next-token probabilities of a tiny model on every two-token continuation of a fixed first
+token over a ten-symbol vocabulary and prints the sum of the products, $1$ up to rounding.
+:::
+::::
+:::
+
+The fourth exercise quantifies the saving of Part 2 during training. It compares one pass with the passes over all
+prefixes.
+
+::: {#exr-dec-one-pass-saving}
+#### The saving of one pass
+
+Count the positions processed by $n$ separate passes on $x_{1:1}, \dots, x_{1:n}$, compare with one pass on $x_{1:n}$, and
+evaluate the ratio for $n = 1024$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Separate passes process $1 + 2 + \dots + n = n(n + 1)/2$ positions, one pass processes $n$, a ratio of $(n + 1)/2$, which is
+$512.5$ for $n = 1024$. The work per position also grows with the length through attention, so the saving in operations is
+larger still.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reports the forward FLOPs of SmolLM2-135M for one sequence of $1024$ tokens and for all its
+prefixes, and prints their ratio.
+:::
+::::
+:::
+
+For a mask that is reflexive but not transitive, the dependency sets of Part 1 grow with depth. The fifth exercise proves
+that they grow monotonically and stop growing after at most $n - 1$ layers.
+
+::: {#exr-dec-reach-stabilises}
+#### The reach stabilises
+
+Let $A$ be a reflexive mask on $n$ positions. Show that $A^l(i) \subseteq A^{l+1}(i)$, and that
+$A^{n-1}(i) = A^l(i)$ for every $l \geq n - 1$; this common set is the set of $j$ reachable from $i$ by a chain of pairs of $A$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$A^{l+1}(i) = \bigcup_{j \in A(i)} A^l(j) \supseteq A^l(i)$ because $i \in A(i)$. By induction, $k \in A^l(i)$ if and only
+if there is a chain $i = j_0, j_1, \dots, j_l = k$ with $(j_{r-1}, j_r) \in A$; by reflexivity, chains may repeat a position,
+so $A^l(i)$ is the set of $k$ reachable by a chain of at most $l$ steps. A shortest chain from $i$ to a reachable $k$ visits
+distinct positions, so it has at most $n - 1$ steps. Hence $A^{n-1}(i)$ already contains every reachable $k$, and the
+increasing sequence is constant from $l = n - 1$ on.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds models of depth $1$ to $6$ with a window of two positions on six tokens from configurations,
+and prints for each depth which inputs the last position depends on, by changing one token at a time.
+:::
+::::
+:::
+
+The sixth exercise shows that Part 2 really needs the causal mask. A single bidirectional layer already violates it.
+
+::: {#exr-dec-prefix-invariance-fails}
+#### Prefix invariance fails without the mask
+
+Give a one-layer model with the bidirectional mask for which $\mathbf z_1$ on $x_{1:2}$ differs from $\mathbf z_1$ on
+$x_{1:1}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Take one head with $\mathbf W^Q = \mathbf 0$, so all weights in a row are equal, $\mathbf W^V = \mathbf W_O = \mathbf I$,
+no feed-forward term, the normalisations replaced by the identity, $\mathbf W_P = \mathbf 0$ and distinct token embeddings
+$\mathbf e_a \neq \mathbf e_b$. On $x_{1:1} = (a)$ the final state at position $1$ is $\mathbf e_a + \mathbf e_a$. On
+$x_{1:2} = (a, b)$ it is $\mathbf e_a + \frac12(\mathbf e_a + \mathbf e_b)$. With $\mathbf W_U = \mathbf I$ the logits are
+these states, and they differ.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a one-layer bidirectional model from a configuration and prints the logits at position $1$
+for an input and for its first token alone.
+:::
+::::
+:::
+
+The seventh exercise proves the claim of @exm-dec-prefix-factorisation. It adapts the proof of Parts 2 and 3 to the prefix
+mask.
+
+::: {#exr-dec-prefix-model-factorisation}
+#### A prefix model factorises its continuations
+
+For a model with mask $A_p$ on every length $n \geq p$, show that for $p \leq t \leq n$ the logits $\mathbf z_t$ on
+$x_{1:n}$ equal those on $x_{1:t}$, and that $\prod_{t=p}^{n-1} p(x_{t+1} \mid x_{\leq t})$ is a distribution on
+$\mathcal V^{n - p}$ for every prefix $x_{1:p}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Repeat the induction of Part 2 for the rows $i \leq t$, with $t \geq p$. On $n$ positions the row set of $i$ is
+$\{1, \dots, \max(i, p)\}$, and on $t$ positions it is the same set, because $\max(i, p) \leq t$. All rows it involves have
+indices at most $t$ and agree by the induction hypothesis, so the rows $i \leq t$ agree after every layer. Then the output
+at $t \geq p$ is a function of $x_{\leq t}$, and the induction of Part 3, started at $n = p + 1$ and summing out the last
+token first, shows that the product sums to $1$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a prefix model with $p = 3$ from a configuration and prints, for $t = 3, \dots, 6$, the
+largest difference between the logits at $t$ on six tokens and on the first $t$ tokens.
+:::
+::::
+:::
+
+The eighth exercise makes @exm-dec-ancestral-sampling a proof. It identifies the law of the sampled sequence.
+
+::: {#exr-dec-ancestral-exact}
+#### The law of a sampled sequence
+
+Let $X_1 = x_1$ and, for $t = 1, \dots, n - 1$, draw $X_{t+1}$ from $p_{\boldsymbol\theta}(\cdot \mid X_{\leq t})$
+independently of everything else given $X_{\leq t}$. Show that $P(X_{2:n} = x_{2:n}) = q_{\boldsymbol\theta}(x_{2:n} \mid x_1)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By induction on $n$. For $n = 2$, $P(X_2 = x_2) = p_{\boldsymbol\theta}(x_2 \mid x_1)$. If the claim holds for $n$, then
+$P(X_{2:n+1} = x_{2:n+1}) = P(X_{2:n} = x_{2:n})\, P(X_{n+1} = x_{n+1} \mid X_{\leq n} = x_{\leq n}) =
+q_{\boldsymbol\theta}(x_{2:n} \mid x_1)\, p_{\boldsymbol\theta}(x_{n+1} \mid x_{\leq n}) = q_{\boldsymbol\theta}(x_{2:n+1} \mid x_1)$.
+Part 2 is what makes $p_{\boldsymbol\theta}(\cdot \mid x_{\leq t})$ a well-defined function of the prefix, so that the
+sampler and $q_{\boldsymbol\theta}$ use the same conditionals.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #12, #48, #49: samples many two-token continuations of a fixed token from SmolLM2-135M with a seed,
+and prints the empirical frequency of the most common continuation next to its probability from the token log-probabilities.
+:::
+::::
+:::
+
+Packed training sequences put several documents in one row of a batch. The ninth exercise proves that with the document
+mask of @exr-dec-document-mask the packed loss is the sum of the losses of the documents.
+
+::: {#exr-dec-packing-loss}
+#### Packing does not change the loss
+
+Pack documents $x^{(1)}, \dots, x^{(r)}$ into one sequence, use the document mask in every layer, and let the position
+embedding of each token be that of its position inside its own document. Show that the logits at every position equal
+those obtained on the document alone, so the packed loss, without the targets that cross a document boundary, is the sum of
+the per-document losses.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let position $i$ lie in document $b$, whose positions in the packed sequence are $a + 1, \dots, a + m$. The document mask
+gives $i$ the row set $\{a + 1, \dots, i\}$, and position $i$ receives the embedding of token $x_{i - a}^{(b)}$ at position
+$i - a$. Relabelling $a + k \mapsto k$ turns the packed computation on these rows into the causal computation on
+$x^{(b)}$: by induction on the layers, as in Part 2, every row of document $b$ is computed from rows of document $b$ only,
+with the same scores, weights and row-wise maps. So the logits agree, each target inside document $b$ gets the same loss
+term, and summing over positions sums over documents.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a tiny causal model from a configuration and prints the loss of two packed documents with
+the document mask next to the sum of the two separate losses.
+:::
+::::
+:::
+
+The last exercise connects the theorem to gradients. The loss at a position sends no gradient to later inputs, but a subtle
+exception arises with tied embeddings.
+
+::: {#exr-dec-gradient-future}
+#### Gradients do not flow backwards in time, almost
+
+Let $\ell_t = -\log p_{\boldsymbol\theta}(x_{t+1} \mid x_{\leq t})$. Show that $\partial \ell_t / \partial \mathbf h_s^{(0)} = \mathbf 0$
+for $s > t$. Then show that with tied embeddings $\partial \ell_t / \partial (\mathbf W_E)_v$ can be nonzero for
+$v = x_{t+1}$ even if $x_{t+1}$ does not occur in $x_{\leq t}$, and explain why this does not contradict the first claim.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By Part 1 with the causal mask, $\mathbf z_t$ is a function of $\mathbf h_1^{(0)}, \dots, \mathbf h_t^{(0)}$ alone (the
+proof of Part 1 shows locality in the rows of $\mathbf H^{(0)}$, not only in the tokens). The target $x_{t+1}$ only
+selects which coordinate of $\operatorname{softmax}(\mathbf z_t)$ enters $\ell_t$. So $\ell_t$ does not take
+$\mathbf h_s^{(0)}$, $s > t$, as an argument and its partial derivative there is zero.
+
+With tied embeddings, $\ell_t$ also depends on $\mathbf W_E$ through $\mathbf W_U = \mathbf W_E^\top$, and by
+@exr-dec-embedding-gradient the column of $\mathbf W_U$ belonging to $v = x_{t+1}$ gets the gradient
+$(p_{t, v} - 1)\, \mathbf g_t \neq \mathbf 0$ in general. This is a gradient with respect to a parameter, the row of the
+table that the output layer shares, not with respect to the input row $\mathbf h_{t+1}^{(0)}$; the input at position $t + 1$
+still has no influence on $\ell_t$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: trains a tiny tied model from a configuration for one step with the loss at one position only and
+prints which token-embedding rows changed, including the row of the target.
+:::
+::::
+:::
+::::
+
+## Counting the parameters
+
+The size of a language model is quoted as its number of parameters, and Raschka computes it for his GPT-2 by summing the
+sizes of the parameter tensors, finding $163$ million where he expected $124$ million until he accounts for weight tying
+[@raschkaBuildLargeLanguage2025, Sec. 4.6]. Bishop asks for the same count for BERT-Large as an exercise
+[@bishop2024deeplearning, Exercise 12.16]. Both computations follow from one formula. The theorem states it for the model of
+@def-dec-decoder-only-model with $h$ dividing $d$, layer normalisation with a gain and a shift everywhere, and no bias in the
+unembedding; it counts every trainable scalar once, so a tied matrix counts once. Let $c_{\text{emb}} = 1$ for tied and
+$c_{\text{emb}} = 2$ for untied embeddings, and let $n_{\text{bias}}$ be the number of bias coordinates in one block, the
+same in every block, so $0 \leq n_{\text{bias}} \leq 5d + d_{\text{ff}}$.
+
+:::: {.statement-box}
+::: {#thm-dec-parameter-count}
+#### Parameter count of a decoder-only model
+
+1. The decoder-only model has
+   $$
+   N = c_{\text{emb}} V d + n_{\text{ctx}} d + D\big(4d^2 + 2 d\, d_{\text{ff}} + 4d + n_{\text{bias}}\big) + 2d
+   $${#eq-dec-parameter-count}
+   parameters.
+2. If $d_{\text{ff}} = 4d$, the **non-embedding count** $N_{\text{ne}} = N - c_{\text{emb}} V d - n_{\text{ctx}} d$ satisfies
+   $$
+   12 D d^2 \leq N_{\text{ne}} \leq 12 D d^2 + 13 D d + 2d ,
+   \qquad
+   0 \leq \frac{N}{12 D d^2} - 1 \leq \frac{2V + n_{\text{ctx}} + 2}{12 D d} + \frac{13}{12 d} .
+   $${#eq-dec-twelve-d-squared}
+   The upper bounds are attained by untied embeddings with every bias present.
+:::
+
+::::
+
+*Proof of Part 1.* The token embedding has $Vd$ entries and the position embedding $n_{\text{ctx}} d$. The unembedding
+$\mathbf W_U \in \mathbb R^{d \times V}$ adds $Vd$ more if untied and nothing if tied, so the embeddings contribute
+$c_{\text{emb}} V d + n_{\text{ctx}} d$. In one block, the attention of @def-sup-multi-head-attention has, for each of the
+$h$ heads, three matrices in $\mathbb R^{d \times d_k}$, that is $3 h d d_k = 3d^2$ entries since $h d_k = d$, and the output
+projection $\mathbf W_O \in \mathbb R^{h d_k \times d}$ has $d^2$; together $4d^2$. The feed-forward network has
+$\mathbf W_1 \in \mathbb R^{d \times d_{\text{ff}}}$ and $\mathbf W_2 \in \mathbb R^{d_{\text{ff}} \times d}$, $2 d\, d_{\text{ff}}$
+entries. The two layer normalisations have a gain and a shift each, $4d$. The possible biases are those of the query, key
+and value projections ($3d$), of $\mathbf W_O$ ($d$), $\mathbf b_1$ ($d_{\text{ff}}$) and $\mathbf b_2$ ($d$), at most
+$5d + d_{\text{ff}}$ in all, of which the block has $n_{\text{bias}}$. So a block has
+$4d^2 + 2d\, d_{\text{ff}} + 4d + n_{\text{bias}}$ parameters, the $D$ blocks $D$ times as many, and
+$\operatorname{LN}_{\text{f}}$ adds $2d$. Summing gives @eq-dec-parameter-count; the mask contributes nothing
+(@exm-dec-mask-no-parameters).
+
+*Proof of Part 2.* With $d_{\text{ff}} = 4d$, $4d^2 + 2d\, d_{\text{ff}} = 12 d^2$, so
+$N_{\text{ne}} = 12 D d^2 + D(4d + n_{\text{bias}}) + 2d$. The added terms are nonnegative, and $n_{\text{bias}} \leq 5d + 4d$
+gives $D(4d + n_{\text{bias}}) \leq 13 D d$. Hence $12 D d^2 \leq N_{\text{ne}} \leq 12 D d^2 + 13 D d + 2d$. For the total,
+$N - 12 D d^2 = c_{\text{emb}} V d + n_{\text{ctx}} d + D(4d + n_{\text{bias}}) + 2d$ lies between $0$ and
+$2 V d + n_{\text{ctx}} d + 13 D d + 2d$; dividing by $12 D d^2$ gives the second chain of inequalities, since
+$(2V + n_{\text{ctx}} + 2) d / (12 D d^2) = (2V + n_{\text{ctx}} + 2)/(12 D d)$ and $13 D d / (12 D d^2) = 13/(12 d)$. Both
+upper bounds are reached exactly when $c_{\text{emb}} = 2$ and $n_{\text{bias}} = 9d$. $\square$
+
+Raschka obtains the totals for particular configurations by summing tensor sizes in code; the closed form, its proof and the
+error bound of the $12 D d^2$ rule are given here. The rule says that the blocks dominate once $D d$ is large compared with
+the vocabulary, and that the parameters grow linearly in depth and quadratically in width.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example evaluates one block of GPT-2 small. The bracket of @eq-dec-parameter-count with every bias present is
+$12d^2 + 13d$.
+
+::: {#exm-dec-block-gpt2-small}
+#### One block of GPT-2 small
+
+With $d = 768$, $d_{\text{ff}} = 3072$ and $n_{\text{bias}} = 5d + d_{\text{ff}} = 6912$, a block has
+$4 \cdot 768^2 + 2 \cdot 768 \cdot 3072 + 4 \cdot 768 + 6912 = 7\,077\,888 + 9\,984 = 7\,087\,872$ parameters; the
+$12 d^2$ term is $99.86\%$ of it.
+:::
+
+Raschka's model has no biases in the query, key and value projections and untied embeddings. The formula reproduces the
+total his code prints.
+
+::: {#exm-dec-raschka-untied}
+#### Raschka's GPT model
+
+Raschka's configuration has `qkv_bias` false [@raschkaBuildLargeLanguage2025, Sec. 4.1], so
+$n_{\text{bias}} = d + d_{\text{ff}} + d = 4608$ and a block has $12 d^2 + 4d + 4608 = 7\,085\,568$ parameters. With
+untied embeddings,
+$$
+N = 2 \cdot 50\,257 \cdot 768 + 1024 \cdot 768 + 12 \cdot 7\,085\,568 + 1536 = 163\,009\,536 ,
+$$
+the "Total number of parameters: 163,009,536" of [@raschkaBuildLargeLanguage2025, Sec. 4.6].
+:::
+
+Tying the embeddings removes one $V \times d$ matrix. That is the whole difference between Raschka's count and the advertised
+size of GPT-2 small.
+
+::: {#exm-dec-raschka-tied}
+#### Weight tying explains 124 million
+
+With $c_{\text{emb}} = 1$ the count drops by $Vd = 38\,597\,376$ to $124\,412\,160$, the "Number of trainable parameters
+considering weight tying: 124,412,160" of [@raschkaBuildLargeLanguage2025, Sec. 4.6].
+:::
+
+Raschka's first exercise of the chapter compares the two sub-layers of a block. The formula splits the block count between
+them.
+
+::: {#exm-dec-ffn-versus-attention}
+#### Feed-forward against attention
+
+In Raschka's block the feed-forward network has $2 d\, d_{\text{ff}} + d_{\text{ff}} + d = 8 d^2 + 5 d = 4\,722\,432$
+parameters and the attention $4 d^2 + d = 2\,360\,064$ (its only bias is that of $\mathbf W_O$), the numbers of
+[@raschkaBuildLargeLanguage2025, Exercise 4.1, App. C]. With $d_{\text{ff}} = 4d$ the feed-forward network holds twice the
+weights of attention.
+:::
+
+The weights released for GPT-2 do have query, key and value biases, which Raschka switches on when he loads them. The count
+changes by $3d$ per block.
+
+::: {#exm-dec-gpt2-released}
+#### GPT-2 small with every bias
+
+With $n_{\text{bias}} = 5d + d_{\text{ff}}$ and tied embeddings,
+$N = 50\,257 \cdot 768 + 1024 \cdot 768 + 12 \cdot 7\,087\,872 + 1536 = 124\,439\,808$, which is $12 \cdot 3 \cdot 768 =
+27\,648$ more than in @exm-dec-raschka-tied. Raschka keeps these biases off until he loads the pretrained weights
+[@raschkaBuildLargeLanguage2025, Sec. 4.1].
+:::
+
+The $12 D d^2$ rule predicts how the size reacts to depth and width. The example compares the two ways of doubling a model.
+
+::: {#exm-dec-width-versus-depth}
+#### Doubling depth or width
+
+Doubling $D$ doubles $12 D d^2$; doubling $d$ multiplies it by four. Starting from GPT-2 small, $D = 24$ at $d = 768$ gives
+about $170$ million block parameters, while $D = 12$ at $d = 1536$ gives about $340$ million.
+:::
+
+Raschka's second exercise asks for the larger GPT-2 models. The formula gives all of them, tied and untied.
+
+::: {#exm-dec-gpt2-family-counts}
+#### GPT-2 medium, large and XL
+
+With Raschka's biases ($n_{\text{bias}} = 2d + d_{\text{ff}}$), $V = 50\,257$ and $n_{\text{ctx}} = 1024$:
+
+| model | $D$ | $d$ | $N$ untied | $N$ tied | $12 D d^2$ |
+|---|---|---|---|---|---|
+| medium | $24$ | $1024$ | $406\,212\,608$ | $354\,749\,440$ | $301\,989\,888$ |
+| large | $36$ | $1280$ | $838\,220\,800$ | $773\,891\,840$ | $707\,788\,800$ |
+| XL | $48$ | $1600$ | $1\,637\,792\,000$ | $1\,557\,380\,800$ | $1\,474\,560\,000$ |
+
+The XL row matches the $1{,}637{,}792{,}000$ and $1{,}557{,}380{,}800$ of Raschka's solution
+[@raschkaBuildLargeLanguage2025, Exercise 4.2, App. C].
+:::
+
+For a large model the $12 D d^2$ rule is all one needs. GPT-3 is the standard example.
+
+::: {#exm-dec-gpt3}
+#### GPT-3
+
+With $D = 96$ and $d = 12\,288$ [@kamathLargeLanguageModels2024, Table 2.3], $12 D d^2 = 173\,946\,175\,488 \approx 1.74
+\times 10^{11}$, against the quoted $175$ billion. GPT-3 keeps GPT-2's tokenization [@brownLanguageModelsAre2020, Sec. 2.1], so its vocabulary has $50\,257$
+tokens. With tied embeddings, $n_{\text{ctx}} = 2048$ and every bias, @eq-dec-parameter-count gives $1.746 \times 10^{11}$, and the
+embeddings are $0.35\%$ of it.
+:::
+
+The share of the embedding falls quickly with the width. @fig-dec-embedding-share plots it for three vocabulary sizes.
+
+::: {#exm-dec-embedding-share}
+#### Small models are mostly embedding
+
+For tied embeddings the share of $\mathbf W_E$ is $Vd / N$. With the aspect ratio $D = d/64$ of GPT-2 small and
+$n_{\text{ctx}} = 2048$ and $V = 50\,257$ it falls from about one half at $d = 512$ to under $1\%$ from
+$d = 5184$ on. GPT-2 small has
+$31\%$ of its parameters in $\mathbf W_E$, GPT-2 XL $5.2\%$.
+
+![The share of the parameters of a tied decoder-only model held by the token embedding, against the width $d$ with depth $D = d/64$, for three vocabulary sizes. The dots are three configurations with their actual depths and $V = 50\,257$.](figures/dec-embedding-share.svg){#fig-dec-embedding-share width=80%}
+:::
+
+Current small models depart from GPT-2 in several components that later sections of this chapter study. Their count still
+follows by the argument of Part 1, component by component, and the result can be checked against a real model.
+
+::: {#exm-dec-smollm2}
+#### SmolLM2-135M
+
+The configuration of SmolLM2-135M has $V = 49\,152$, $d = 576$, $D = 30$, $h = 9$ query heads with $d_k = 64$, $3$
+key-value heads, $d_{\text{ff}} = 1536$, tied embeddings, no biases and no position embedding. Its key and value projections
+map to $3 \cdot 64 = 192$ dimensions, its feed-forward layer is gated with three $d \times d_{\text{ff}}$ matrices, and its
+normalisations have a gain only. Per block: attention $2 d^2 + 2 \cdot 576 \cdot 192 = 884\,736$, feed-forward
+$3 \cdot 576 \cdot 1536 = 2\,654\,208$, normalisations $2 \cdot 576$, together $3\,540\,096$. In total
+$49\,152 \cdot 576 + 30 \cdot 3\,540\,096 + 576 = 134\,515\,008$, of which the embedding is $21\%$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise is a direct use of @eq-dec-parameter-count. It counts a small configuration of a realistic shape.
+
+::: {#exr-dec-count-small-config}
+#### Counting a small model
+
+Count the parameters of a decoder-only model with $V = 32\,000$, $n_{\text{ctx}} = 2048$, $d = 512$, $D = 8$,
+$d_{\text{ff}} = 2048$, untied embeddings and every bias. What fraction lies in the blocks?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Embeddings: $2 \cdot 32\,000 \cdot 512 + 2048 \cdot 512 = 32\,768\,000 + 1\,048\,576$. One block:
+$12 \cdot 512^2 + 13 \cdot 512 = 3\,152\,384$, eight blocks $25\,219\,072$. Final normalisation $1024$. Total
+$N = 59\,036\,672$, of which the blocks are $42.7\%$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds this configuration as a small model and prints its parameter count from the
+architecture summary.
+:::
+::::
+:::
+
+The second exercise isolates the block. It derives the two block counts used in the examples.
+
+::: {#exr-dec-block-formula}
+#### Two block counts
+
+Show that with $d_{\text{ff}} = 4d$ a block has $12 d^2 + 13 d$ parameters when every bias is present, and $12 d^2 + 10 d$
+when the query, key and value projections have none.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The bracket of @eq-dec-parameter-count is $4 d^2 + 8 d^2 + 4 d + n_{\text{bias}}$. With every bias,
+$n_{\text{bias}} = 5d + 4d = 9d$, giving $12 d^2 + 13 d$. Without the three projection biases, $n_{\text{bias}} = 6d$,
+giving $12 d^2 + 10 d$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the parameter count of one block of the cached GPT-2 model from its architecture summary
+next to $12 d^2 + 13 d$ for $d = 768$.
+:::
+::::
+:::
+
+The third exercise is Raschka's GPT-2 medium. It applies the formula with his choice of biases.
+
+::: {#exr-dec-gpt2-medium}
+#### GPT-2 medium
+
+Raschka's GPT-2 medium has $d = 1024$, $D = 24$ and $16$ heads [@raschkaBuildLargeLanguage2025, Exercise 4.2]. Compute its
+count untied and tied, with his biases.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+A block has $12 \cdot 1024^2 + 10 \cdot 1024 = 12\,593\,152$, so the blocks give $302\,235\,648$. The embeddings give
+$2 \cdot 50\,257 \cdot 1024 = 102\,926\,336$ untied and $1024 \cdot 1024 = 1\,048\,576$ for positions, and the final
+normalisation $2048$. Untied, $N = 406\,212\,608$; tied, $N = 406\,212\,608 - 51\,463\,168 = 354\,749\,440$. The number of
+heads does not enter.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds the medium configuration with untied and with tied embeddings and prints both
+parameter counts.
+:::
+::::
+:::
+
+Bishop's exercise counts BERT-Large, an encoder-only model. The fourth exercise shows that the formula applies because the
+mask carries no parameters.
+
+::: {#exr-dec-bert-large}
+#### BERT-Large
+
+BERT-Large has inputs of at most $512$ tokens, $d = 1024$, a vocabulary of $30\,000$, $24$ layers of $16$ heads with
+$d_k = 64$ and feed-forward width $4096$. Show that it has approximately $340$ million parameters
+[@bishop2024deeplearning, Exercise 12.16].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+An encoder-only layer differs from a decoder-only one only in its mask, which has no parameters, so
+@eq-dec-parameter-count applies with $16 \cdot 64 = 1024 = d$. With tied embeddings and every bias: token embedding
+$30\,000 \cdot 1024 = 30\,720\,000$, positions $512 \cdot 1024 = 524\,288$, blocks
+$24 (12 \cdot 1024^2 + 13 \cdot 1024) = 302\,309\,376$, one more normalisation $2048$; in total $333\,555\,712 \approx
+3.3 \times 10^8$, which is the $340$ million of the exercise to within $2\%$. The blocks hold $91\%$ of it.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds an encoder-only model with these dimensions and prints its parameter count.
+:::
+::::
+:::
+
+A parameter count turns into memory once the number format is chosen. The fifth exercise reproduces Raschka's memory
+estimate and halves it.
+
+::: {#exr-dec-memory}
+#### From parameters to bytes
+
+Compute the memory of Raschka's untied model in single precision ($4$ bytes per parameter) in mebibytes, and that of the
+tied model in a $2$-byte format.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$163\,009\,536 \cdot 4 / 2^{20} = 621.83$ MiB, the "621.83 MB" of [@raschkaBuildLargeLanguage2025, Sec. 4.6], and
+$124\,412\,160 \cdot 2 / 2^{20} = 237.30$ MiB. These hold the weights only; training also stores gradients and optimiser
+state, which a later chapter counts.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the parameter memory of the cached GPT-2 model in single precision and in a 2-byte format
+from its memory accounting.
+:::
+::::
+:::
+
+The sixth exercise inverts the $12 D d^2$ rule. It designs a model of a target size with a fixed aspect ratio.
+
+::: {#exr-dec-design-width}
+#### Designing a one-billion model
+
+Choose $d$ and $D$ with $d = 128 D$ and $d$ a multiple of $128$ so that $12 D d^2$ is close to $10^9$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$12 D d^2 = 12 d^3 / 128 = 10^9$ gives $d^3 = 1.067 \times 10^{10}$ and $d \approx 2201$. The neighbouring multiples of
+$128$ are $d = 2176$ with $D = 17$, which gives $9.66 \times 10^8$, and $d = 2304$ with $D = 18$, which gives
+$1.147 \times 10^9$. The first is $3.4\%$ below the target, the second $14.7\%$ above, so $d = 2176$, $D = 17$ is closer.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds both candidate configurations as small models and prints their non-embedding
+parameter counts.
+:::
+::::
+:::
+
+The seventh exercise compares an encoder-decoder with a decoder-only model of the same total depth. The cross-attention
+sub-layer is what makes the difference.
+
+::: {#exr-dec-encoder-decoder-count}
+#### Encoder-decoder against decoder-only
+
+Ignoring biases, normalisations and embeddings, compare the original transformer's $6$ encoder and $6$ decoder layers at
+$d = 512$, $d_{\text{ff}} = 2048$ [@vaswani2017attention, Secs. 3.1, 3.3] with a decoder-only model of $12$ layers of the
+same width.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+An encoder layer has self-attention ($4 d^2$) and a feed-forward network ($8 d^2$), $12 d^2$. A decoder layer adds
+cross-attention, another $4 d^2$, for $16 d^2$. The encoder-decoder has $6 \cdot 12 d^2 + 6 \cdot 16 d^2 = 168 d^2 =
+44\,040\,192$, the decoder-only model $144 d^2 = 37\,748\,736$, $14\%$ fewer.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds both models with these dimensions and prints their counts without embeddings.
+:::
+::::
+:::
+
+Many current models replace layer normalisation by a normalisation with a gain only, drop all biases and use no learned
+position embedding. The eighth exercise adapts the formula.
+
+::: {#exr-dec-count-no-bias}
+#### Gain-only normalisation and no biases
+
+Show that a model as in @def-dec-decoder-only-model but with gain-only normalisations, no biases and no position embedding
+has $N = c_{\text{emb}} V d + D(4 d^2 + 2 d\, d_{\text{ff}} + 2 d) + d$ parameters.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Repeat the proof of Part 1 with three changes: each normalisation has $d$ parameters instead of $2d$, so a block has $2d$
+and the final normalisation $d$; $n_{\text{bias}} = 0$; and the term $n_{\text{ctx}} d$ disappears. The attention and
+feed-forward matrices are unchanged.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds a small model with gain-only normalisation, no biases and no position embedding from a
+configuration and prints its count next to the formula.
+:::
+::::
+:::
+
+The ninth exercise extends the count to two changes that SmolLM2 already showed. Key-value heads shrink attention, and
+the gated feed-forward layer has a third matrix.
+
+::: {#exr-dec-count-grouped-gated}
+#### Fewer key-value heads and a gated feed-forward layer
+
+With $h_{\text{kv}}$ key-value heads, the key and value projections map to $h_{\text{kv}} d_k$ dimensions; a gated
+feed-forward layer has three $d \times d_{\text{ff}}$ matrices. Give the block count with gain-only normalisations and no
+biases, and evaluate the model with $V = 32\,000$ tied, $d = 2048$, $h = 32$, $h_{\text{kv}} = 8$, $d_{\text{ff}} = 8192$,
+$D = 24$ and no position embedding.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Queries and output keep $d \times d$ matrices, keys and values have $d \times h_{\text{kv}} d_k$, so attention has
+$2 d^2 + 2 d\, h_{\text{kv}} d_k$; the feed-forward layer has $3 d\, d_{\text{ff}}$; the normalisations $2d$. A block has
+$2 d^2 + 2 d\, h_{\text{kv}} d_k + 3 d\, d_{\text{ff}} + 2d$. Here $d_k = 64$, so attention is
+$8\,388\,608 + 2\,097\,152 = 10\,485\,760$, the feed-forward layer $50\,331\,648$, a block $60\,821\,504$. With
+$32\,000 \cdot 2048 = 65\,536\,000$ for the embedding and $2048$ for the final normalisation, $N = 1\,525\,254\,144$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds this configuration with grouped key-value heads and a gated feed-forward layer and
+prints its parameter count.
+:::
+::::
+:::
+
+The last exercise asks when the $12 D d^2$ rule is good to one percent. It uses the bound of Part 2 along the family of
+shapes of @fig-dec-embedding-share.
+
+::: {#exr-dec-twelve-d-squared-threshold}
+#### When is $12 D d^2$ accurate to one percent?
+
+Let $V = 50\,257$, $n_{\text{ctx}} = 1024$ and $D = d/64$. Find the smallest multiple $d$ of $64$ for which Part 2
+guarantees $N / (12 D d^2) - 1 < 0.01$ for every choice of tying and biases, and say whether the guarantee is sharp.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With $D = d/64$ the bound is $64 (2V + n_{\text{ctx}} + 2) / (12 d^2) + 13 / (12 d) = 541\,546.7 / d^2 + 1.0833 / d$. It is
+decreasing in $d$, and it is below $0.01$ when $0.01 d^2 - 1.0833 d - 541\,546.7 > 0$, that is
+$d > (1.0833 + \sqrt{1.0833^2 + 4 \cdot 0.01 \cdot 541\,546.7}) / 0.02 \approx 7413$. The smallest multiple of $64$ is
+$d = 7424$, with $D = 116$, where the bound is $0.00997$; at $d = 7360$ it is $0.01014$. The guarantee is sharp: by Part 2
+the bound is attained by untied embeddings with every bias, so for that choice the relative error at $d = 7360$ exceeds
+one percent.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds untied models with every bias at $d = 7360$ and $d = 7424$ and
+prints $N / (12 D d^2) - 1$ for each.
+:::
+::::
+:::
+::::

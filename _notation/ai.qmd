@@ -12,6 +12,19 @@
 | $N$, $C$ | number of parameters, training compute in floating-point operations |
 | $E$, $k$ | number of experts of a mixture-of-experts layer and the number routed per token |
 | $B$ | batch size, in sequences |
+| $n_{\text{ctx}}$ | context length: the largest number of positions a model reads |
+| $\mathbf W_E$, $\mathbf W_P$, $\mathbf W_U$ | token embedding, position embedding and unembedding matrices |
+| $\mathbf M_A$ | mask matrix of a set $A$ of allowed query-key pairs ($0$ allowed, $-\infty$ not); $A_c$ is the causal mask |
+| $\operatorname{LN}$, $\operatorname{RMSNorm}$ | layer normalisation and root-mean-square normalisation, with gain $\mathbf g$ |
+| $\mathbf R_t$, $\theta_c$, $b$ | rotary matrix at position $t$, frequency of pair $c$, and the rotary base, $\theta_c = b^{-2c/d_k}$ |
+| $\lambda_a$ | ALiBi slope of head $a$ |
+| $w$ | attention window of sliding-window attention |
+| $b_{\text{val}}$ | bytes per stored value |
+| $\mathbf W_r$, $g_i(\mathbf x)$ | router of a mixture of experts and the gate of expert $i$ |
+| $f_i$, $P_i$, $\gamma$ | fraction of tokens dispatched to expert $i$, its mean router probability, and the capacity factor |
+| $\mathbf A$, $\mathbf B$, $\mathbf C$, $\boldsymbol\Delta$ | matrices and step of a state-space model; $\bar{\mathbf A}$, $\bar{\mathbf B}$ after discretisation |
+| $d_{\text{state}}$ | state dimension of a state-space model per channel |
+| $L$, $L'$, $r = L'/L$ | training context length, target length and the extension ratio of position interpolation |
 | $M_{\text{KV}}$ | size of the key-value cache, in bytes |
 | $\tau$ | sampling temperature |
 | $s$, $z$ | scale and zero point of a quantizer |

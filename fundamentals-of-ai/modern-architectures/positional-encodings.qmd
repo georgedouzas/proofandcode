@@ -1,0 +1,2787 @@
+---
+pagetitle: "Positional encodings"
+---
+
+# Positional encodings {#sec-positional-encodings}
+
+Self-attention compares every token with every other one through dot products, and nothing in that comparison says
+which token came first. Bishop puts it as a property of the whole layer: "permuting the order of the input tokens [...]
+results in the same permutation of the rows of the output matrix" [@bishop2024deeplearning, Sec. 12.1.9]. A language
+model needs order, since "The food was bad, not good at all" and "The food was good, not bad at all" contain the same
+tokens. This section proves the permutation property, then studies the three ways of putting order back that decoder-only
+models use: learned absolute positions added to the input, as in GPT-2 [@raschkaBuildLargeLanguage2025, Sec. 2.8]; rotary
+position embeddings, which rotate queries and keys [@suRoFormerEnhancedTransformer2021]; and attention with linear biases,
+which subtracts a multiple of the distance from each score [@pressTrainShortTest2021]. The sinusoidal encoding of the
+original transformer is defined in Fundamentals of Machine Learning (@def-sup-sinusoidal-positional-encoding) and is used
+here only as a point of comparison.
+
+The two relative methods prepare the long-context section of this chapter: how a model behaves at distances it never saw
+in training depends on what its positional encoding does at those distances, and the theorems below say exactly what the
+rotary and linear-bias encodings do there.
+
+Notation. A sequence of $n$ tokens enters a layer as $\mathbf X \in \mathbb R^{n \times d}$ with rows $\mathbf x_t^\top$,
+$t = 1, \dots, n$. A head has projections $\mathbf W_Q, \mathbf W_K, \mathbf W_V \in \mathbb R^{d \times d_k}$, so the
+query, key and value of position $t$ are $\mathbf q_t = \mathbf W_Q^\top \mathbf x_t$, $\mathbf k_t = \mathbf
+W_K^\top \mathbf x_t$ and $\mathbf v_t = \mathbf W_V^\top \mathbf x_t$, the rows of $\mathbf X\mathbf W_Q$, $\mathbf
+X\mathbf W_K$ and $\mathbf X\mathbf W_V$ (@def-sup-scaled-dot-product-attention). The query position is $t$, the key
+position $s$, and their offset $\Delta = t - s$. The softmax of a matrix is taken row by row.
+
+For more on this topic, see @bishop2024deeplearning [Sec. 12.1.9], @raschkaBuildLargeLanguage2025 [Sec. 2.8],
+@kamathLargeLanguageModels2024 [Sec. 2.3.4], @suRoFormerEnhancedTransformer2021 and @pressTrainShortTest2021.
+
+## Attention without positions
+
+Fundamentals of Machine Learning observes that attention "produces the same output regardless of the order of rows" of
+its keys and values. The precise statement is an equivariance: reordering the input reorders the output in the same way,
+and nothing else changes. The proposition below proves it for one head, for multi-head attention and for a whole stack of
+transformer layers, following Bishop's statement and his Exercise 12.7 [@bishop2024deeplearning, Sec. 12.1.9 and
+Exercise 12.7].
+
+:::: {.statement-box}
+::: {#prp-pos-permutation-equivariance}
+#### Attention without positions is permutation-equivariant
+
+Let $\mathbf X \in \mathbb R^{n \times d}$ carry no positional information, let $\mathbf P$ be an $n \times n$ permutation
+matrix, and let
+$$\operatorname{SA}(\mathbf X) = \operatorname{softmax}\Big(\frac{\mathbf X\mathbf W_Q\mathbf W_K^\top\mathbf
+X^\top}{\sqrt{d_k}}\Big)\mathbf X\mathbf W_V$$
+be self-attention without a mask (@def-sup-scaled-dot-product-attention with $\mathbf Q = \mathbf X\mathbf W_Q$, $\mathbf K
+= \mathbf X\mathbf W_K$, $\mathbf V = \mathbf X\mathbf W_V$). Then:
+
+1. $\operatorname{SA}(\mathbf P\mathbf X) = \mathbf P\operatorname{SA}(\mathbf X)$;
+2. the same holds for multi-head self-attention (@def-sup-multi-head-attention), for every map that acts on each row
+   separately (a feed-forward network, layer normalisation), for residual connections, and for every composition of
+   these. In particular a stack $F$ of unmasked transformer layers satisfies $F(\mathbf P\mathbf X) = \mathbf P F(\mathbf
+   X)$.
+:::
+
+::::
+
+Write $\pi$ for the permutation of $\{1, \dots, n\}$ with $\mathbf P_{t,\pi(t)} = 1$, so that row $t$ of $\mathbf P\mathbf
+X$ is $\mathbf x_{\pi(t)}^\top$, and $(\mathbf P\mathbf A\mathbf P^\top)_{ts} = A_{\pi(t)\pi(s)}$ for any $n \times n$
+matrix $\mathbf A$. The first step is that the row-wise softmax commutes with this simultaneous reordering of rows and
+columns. Indeed,
+$$\operatorname{softmax}(\mathbf P\mathbf A\mathbf P^\top)_{ts} = \frac{e^{A_{\pi(t)\pi(s)}}}{\sum_{u=1}^n
+e^{A_{\pi(t)\pi(u)}}} = \frac{e^{A_{\pi(t)\pi(s)}}}{\sum_{u'=1}^n e^{A_{\pi(t)u'}}} =
+\operatorname{softmax}(\mathbf A)_{\pi(t)\pi(s)} = \big(\mathbf P\operatorname{softmax}(\mathbf A)\mathbf
+P^\top\big)_{ts},$$
+where the middle equality renames $u' = \pi(u)$, which runs over all of $\{1, \dots, n\}$ because $\pi$ is a bijection.
+Now let $\mathbf A(\mathbf X) = \mathbf X\mathbf W_Q\mathbf W_K^\top\mathbf X^\top/\sqrt{d_k}$. Then $\mathbf A(\mathbf
+P\mathbf X) = \mathbf P\mathbf A(\mathbf X)\mathbf P^\top$, and since $\mathbf P^\top\mathbf P = \mathbf I$,
+$$\operatorname{SA}(\mathbf P\mathbf X) = \mathbf P\operatorname{softmax}(\mathbf A(\mathbf X))\mathbf P^\top\mathbf
+P\mathbf X\mathbf W_V = \mathbf P\operatorname{SA}(\mathbf X),$$
+which is item 1. For item 2, each head of multi-head attention is a self-attention map with its own projections, so it is
+equivariant by item 1; placing the head outputs side by side commutes with multiplying on the left by $\mathbf P$,
+$\operatorname{Concat}(\mathbf P\mathbf H_1, \dots, \mathbf P\mathbf H_h) = \mathbf P\operatorname{Concat}(\mathbf H_1,
+\dots, \mathbf H_h)$, and so does multiplying on the right by $\mathbf W_O$. A map $G$ that applies one function $g$ to
+each row satisfies $G(\mathbf P\mathbf X) = \mathbf P G(\mathbf X)$, because row $t$ of both sides is $g(\mathbf
+x_{\pi(t)})^\top$. A residual connection gives $\mathbf P\mathbf X + F(\mathbf P\mathbf X) = \mathbf P(\mathbf X +
+F(\mathbf X))$ when $F$ is equivariant. Finally, if $F_1$ and $F_2$ are equivariant, $F_2(F_1(\mathbf P\mathbf X)) =
+F_2(\mathbf P F_1(\mathbf X)) = \mathbf P F_2(F_1(\mathbf X))$, so every composition of the pieces is equivariant. $\square$
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The smallest instance has two tokens of width one, so that every score and every attention weight can be written down.
+Swapping the two tokens swaps the two outputs, as item 1 of @prp-pos-permutation-equivariance says.
+
+::: {#exm-pos-equivariance-two-tokens}
+#### Two tokens of width one
+
+Take $d = d_k = 1$, $\mathbf W_Q = \mathbf W_K = \mathbf W_V = 1$ and $\mathbf X = (1, 0)^\top$. The scores are
+$\mathbf A = \begin{pmatrix} 1 & 0 \\ 0 & 0 \end{pmatrix}$, the weights are $(0.731, 0.269)$ in the first row and $(0.5,
+0.5)$ in the second, and $\operatorname{SA}(\mathbf X) = (0.731, 0.5)^\top$. For the swapped input $(0, 1)^\top$ the scores
+are $\begin{pmatrix} 0 & 0 \\ 0 & 1 \end{pmatrix}$ and the output is $(0.5, 0.731)^\top$: the same two numbers in the
+other order.
+:::
+
+The second example says what the proposition means for language. Bishop's two sentences about food make the point, and
+the classic pair "dog bites man" and "man bites dog" makes it with three tokens.
+
+::: {#exm-pos-equivariance-dog-bites-man}
+#### Who bit whom
+
+"dog bites man" and "man bites dog" are permutations of each other: $\mathbf X' = \mathbf P\mathbf X$ with $\pi$ swapping
+positions 1 and 3. By the proposition, the output vector of "dog" is the same in both sentences, and so is that of "man".
+A model with no positional information gives every token the same representation in both sentences and cannot tell who
+bit whom; Bishop's "The food was bad, not good at all" and "The food was good, not bad at all" fail in the same way
+[@bishop2024deeplearning, Sec. 12.1.9].
+:::
+
+The feed-forward network and layer normalisation of a transformer block act on each position separately. The third
+example checks that this already makes them equivariant, with no computation at all.
+
+::: {#exm-pos-equivariance-rowwise}
+#### Position-wise maps
+
+A feed-forward network $g(\mathbf x) = \mathbf W_2^\top\sigma(\mathbf W_1^\top\mathbf x)$ applied to every row of $\mathbf
+X$ gives an $n \times d$ matrix whose row $t$ depends on $\mathbf x_t$ only. Reordering the rows of the input reorders the
+rows of the output, so $G(\mathbf P\mathbf X) = \mathbf P G(\mathbf X)$ whatever $\mathbf W_1$, $\mathbf W_2$ and $\sigma$
+are. Layer normalisation is the same: it normalises each row with that row's own mean and variance.
+:::
+
+Multi-head attention adds the concatenation of heads and the output projection, and a transformer block adds residual
+connections around both sublayers. The fourth example assembles a block from these pieces and applies item 2.
+
+::: {#exm-pos-equivariance-block}
+#### A whole block
+
+A post-norm block as in Bishop's transformer layer computes $\mathbf Z = \operatorname{LayerNorm}(\operatorname{MHA}(\mathbf X)
++ \mathbf X)$ and then $\operatorname{LayerNorm}(\operatorname{FFN}(\mathbf Z) + \mathbf Z)$
+[@bishop2024deeplearning, Algorithm 12.3]. Each of the six operations is equivariant, so the block is, and a stack of $D$
+blocks is too. For a stack with $D = 12$ blocks and $h = 12$ heads, permuting a 1024-token input permutes the
+$1024 \times d$ output and changes nothing else.
+:::
+
+Equivariance of the token outputs becomes invariance once the outputs are pooled into a single vector. The fifth example
+shows this for the mean, a common pooling for classification.
+
+::: {#exm-pos-equivariance-pooling}
+#### Pooled outputs are invariant
+
+The mean of the output rows is $\frac1n\mathbf 1^\top F(\mathbf X)$. Since $\mathbf 1^\top\mathbf P = \mathbf 1^\top$,
+$\frac1n\mathbf 1^\top F(\mathbf P\mathbf X) = \frac1n\mathbf 1^\top\mathbf P F(\mathbf X) = \frac1n\mathbf 1^\top
+F(\mathbf X)$. A sentiment classifier built on mean-pooled outputs of a position-free encoder gives the same answer for
+both food sentences, one of which is a complaint and the other praise.
+:::
+
+Equivariance has a sharp consequence for repeated tokens. The sixth example takes a sequence in which one token occurs
+twice and shows that both occurrences receive identical outputs, wherever they are.
+
+::: {#exm-pos-equivariance-repeated-token}
+#### A repeated token
+
+In "the cat saw the dog", let $\mathbf P$ swap positions 1 and 4, which hold the same token "the". Then $\mathbf P\mathbf
+X = \mathbf X$, so $F(\mathbf X) = F(\mathbf P\mathbf X) = \mathbf P F(\mathbf X)$, and rows 1 and 4 of $F(\mathbf X)$ are
+equal. This is Raschka's observation about the embedding layer, that the same token ID gets the same vector "regardless of
+where the token ID is positioned" [@raschkaBuildLargeLanguage2025, Sec. 2.8], carried through every layer.
+:::
+
+The seventh example counts how much information the lack of positions destroys. All orderings of the same tokens produce
+the same set of outputs, so a model without positions sees only the multiset of tokens.
+
+::: {#exm-pos-equivariance-orderings}
+#### Orderings that look the same
+
+A sentence of $10$ distinct tokens has $10! = 3\,628\,800$ orderings, and a position-free stack maps all of them to the same
+set of $10$ output vectors. With repeated tokens there are fewer orderings, $n!/\prod_v m_v!$ for multiplicities $m_v$,
+and each of them is still indistinguishable from the others.
+:::
+
+The decoder-only models of this chapter use a causal mask, and the eighth example shows that the mask alone breaks
+equivariance. The computation reuses the two tokens of the first example, now with masked scores.
+
+::: {#exm-pos-equivariance-causal}
+#### The causal mask is not equivariant
+
+With the data of @exm-pos-equivariance-two-tokens and a causal mask, position 1 attends only to itself and outputs $1$;
+position 2 has scores $(0, 0)$, weights $(0.5, 0.5)$ and outputs $0.5$. For the swapped input $(0, 1)^\top$, position 1
+outputs $0$ and position 2 has scores $(0, 1)$ and outputs $0.731$. The swapped output $(0, 0.731)$ is not the swap
+$(0.5, 1)$ of the original, because the mask treats position 1 and position 2 differently.
+:::
+
+Adding a positional vector to each input breaks equivariance in a different way. The ninth example uses two positional
+vectors and the zero input to show it in one line, and it prepares the next unit.
+
+::: {#exm-pos-equivariance-added-positions}
+#### Added positions break equivariance
+
+Let the input be $\mathbf X + \mathbf E$, where row $t$ of $\mathbf E$ is a vector $\mathbf p_t$ attached to position $t$,
+with $\mathbf p_1 \ne \mathbf p_2$. Permuting the tokens but not the positions gives $\mathbf P\mathbf X + \mathbf E$,
+which differs from $\mathbf P(\mathbf X + \mathbf E)$ as soon as $\mathbf P\mathbf E \ne \mathbf E$. For $\mathbf X =
+\mathbf 0$ and $\pi$ swapping $1$ and $2$, the first is $\mathbf E$ and the second has rows $\mathbf p_2, \mathbf p_1,
+\dots$, so even the input to the first layer is no longer a permutation of the original one.
+:::
+
+The last example is the case Fundamentals of Machine Learning describes: queries from one sequence, keys and values from
+another. Combining the two kinds of reordering shows invariance in the keys and values and equivariance in the queries.
+
+::: {#exm-pos-equivariance-cross}
+#### Cross-attention
+
+Let $\mathbf Q \in \mathbb R^{n \times d_k}$ come from a decoder and $\mathbf K, \mathbf V \in \mathbb R^{m \times d_k}$
+from an encoder. For permutation matrices $\mathbf P$ ($n \times n$) and $\mathbf P'$ ($m \times m$),
+$\operatorname{Attention}(\mathbf P\mathbf Q, \mathbf P'\mathbf K, \mathbf P'\mathbf V) = \mathbf
+P\operatorname{softmax}(\mathbf Q\mathbf K^\top/\sqrt{d_k})\mathbf P'^\top\mathbf P'\mathbf V = \mathbf
+P\operatorname{Attention}(\mathbf Q, \mathbf K, \mathbf V)$: reordering the encoder states changes nothing, and reordering
+the decoder queries reorders the outputs. The middle step uses the softmax identity of the proof with different
+permutations on the rows and on the columns.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The proof uses two facts about permutation matrices, that their inverse is their transpose and how they act on rows. The
+first exercise asks for both.
+
+::: {#exr-pos-equivariance-permutation-matrix}
+#### Permutation matrices
+
+Let $\mathbf P$ have entries $P_{t,u} = 1$ if $u = \pi(t)$ and $0$ otherwise, for a permutation $\pi$. Show that row $t$
+of $\mathbf P\mathbf X$ is row $\pi(t)$ of $\mathbf X$, that $(\mathbf P\mathbf A\mathbf P^\top)_{ts} = A_{\pi(t)\pi(s)}$,
+and that $\mathbf P^\top\mathbf P = \mathbf I$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$(\mathbf P\mathbf X)_{tj} = \sum_u P_{tu}X_{uj} = X_{\pi(t)j}$, since only $u = \pi(t)$ contributes. Applying this twice,
+$(\mathbf P\mathbf A\mathbf P^\top)_{ts} = \sum_{u,u'}P_{tu}A_{uu'}P_{su'} = A_{\pi(t)\pi(s)}$. Finally $(\mathbf
+P^\top\mathbf P)_{uu'} = \sum_t P_{tu}P_{tu'}$ counts the $t$ with $\pi(t) = u$ and $\pi(t) = u'$; there is exactly one
+$t$ with $\pi(t) = u$ because $\pi$ is a bijection, so the sum is $1$ if $u = u'$ and $0$ otherwise.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a one-layer model from a configuration and checks, on its first-layer input for a
+reordered five-token sequence, that reordering the tokens reorders the rows as $\pi$ prescribes.
+:::
+::::
+:::
+
+The softmax identity is the heart of the proof. The second exercise proves it for rows and columns together and for
+columns alone, the version used by cross-attention.
+
+::: {#exr-pos-equivariance-softmax}
+#### The softmax and permutations
+
+For $\mathbf A \in \mathbb R^{n \times m}$ and permutation matrices $\mathbf P$ ($n \times n$) and $\mathbf P'$ ($m
+\times m$), show that the row-wise softmax satisfies $\operatorname{softmax}(\mathbf P\mathbf A\mathbf P'^\top) = \mathbf
+P\operatorname{softmax}(\mathbf A)\mathbf P'^\top$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $\pi$ and $\pi'$ be the permutations of $\mathbf P$ and $\mathbf P'$. By @exr-pos-equivariance-permutation-matrix,
+$(\mathbf P\mathbf A\mathbf P'^\top)_{ts} = A_{\pi(t)\pi'(s)}$. The softmax of row $t$ is
+$$\frac{e^{A_{\pi(t)\pi'(s)}}}{\sum_{u=1}^m e^{A_{\pi(t)\pi'(u)}}} = \frac{e^{A_{\pi(t)\pi'(s)}}}{\sum_{u'=1}^m
+e^{A_{\pi(t)u'}}} = \operatorname{softmax}(\mathbf A)_{\pi(t)\pi'(s)},$$
+since $u' = \pi'(u)$ runs over $\{1, \dots, m\}$. The right-hand side is entry $(t, s)$ of $\mathbf
+P\operatorname{softmax}(\mathbf A)\mathbf P'^\top$, again by @exr-pos-equivariance-permutation-matrix.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the attention weights of a one-layer model built from a configuration on a sequence
+and on its reversal, and checks that the second weight matrix is the first with rows and columns reversed.
+:::
+::::
+:::
+
+Fundamentals of Machine Learning states that attention gives "the same output regardless of the order of rows in
+$\mathbf K$ and $\mathbf V$". The third exercise proves this, with the condition that keys and values are reordered
+together.
+
+::: {#exr-pos-equivariance-kv-invariance}
+#### Invariance in the keys and values
+
+Show that $\operatorname{Attention}(\mathbf Q, \mathbf P'\mathbf K, \mathbf P'\mathbf V) = \operatorname{Attention}(\mathbf
+Q, \mathbf K, \mathbf V)$ for every $m \times m$ permutation matrix $\mathbf P'$, and give an example where reordering
+$\mathbf K$ alone changes the output.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By @exr-pos-equivariance-softmax with $\mathbf P = \mathbf I$, $\operatorname{softmax}(\mathbf Q\mathbf K^\top\mathbf
+P'^\top/\sqrt{d_k})\mathbf P'\mathbf V = \operatorname{softmax}(\mathbf Q\mathbf K^\top/\sqrt{d_k})\mathbf P'^\top\mathbf
+P'\mathbf V$, and $\mathbf P'^\top\mathbf P' = \mathbf I$. If only the keys are reordered, the weights move but the
+values do not: with $d_k = 1$, $\mathbf Q = (1)$, keys $(1, 0)$ and values $(1, 0)$, the output is $0.731$; with keys
+$(0, 1)$ and the same values it is $0.269$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the output of a cross-attention head of a model built from a configuration for two
+orders of the encoder states, and checks that the decoder outputs agree.
+:::
+::::
+:::
+
+Bishop asks for the multi-head case as an exercise. The fourth exercise is that exercise, proved directly from the
+definition of multi-head attention.
+
+::: {#exr-pos-equivariance-multi-head}
+#### Bishop's Exercise 12.7
+
+Show that the output of multi-head self-attention (@def-sup-multi-head-attention, with $\mathbf Q = \mathbf K = \mathbf V
+= \mathbf X$) without positional encoding is equivariant with respect to a reordering of the input sequence
+[@bishop2024deeplearning, Exercise 12.7].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Head $i$ is $\mathbf H_i(\mathbf X) = \operatorname{softmax}(\mathbf X\mathbf W_i^Q(\mathbf W_i^K)^\top\mathbf
+X^\top/\sqrt{d_k})\mathbf X\mathbf W_i^V$, a self-attention map, so $\mathbf H_i(\mathbf P\mathbf X) = \mathbf P\mathbf
+H_i(\mathbf X)$ by item 1 of @prp-pos-permutation-equivariance. Concatenation is along columns, so row $t$ of
+$\operatorname{Concat}(\mathbf P\mathbf H_1, \dots, \mathbf P\mathbf H_h)$ is row $\pi(t)$ of $\operatorname{Concat}(\mathbf
+H_1, \dots, \mathbf H_h)$, which means $\operatorname{Concat}(\mathbf P\mathbf H_1, \dots) = \mathbf
+P\operatorname{Concat}(\mathbf H_1, \dots)$. Multiplying on the right by $\mathbf W_O$ preserves this, so
+$\operatorname{MultiHead}(\mathbf P\mathbf X) = \mathbf P\operatorname{MultiHead}(\mathbf X)$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the multi-head attention output of a one-layer model built from a configuration for a
+sequence and a shuffled copy, and compares the rows.
+:::
+::::
+:::
+
+Layer normalisation computes statistics, which might seem to mix positions. The fifth exercise checks that it does not,
+and assembles a pre-norm block, the arrangement of the next sections of this chapter.
+
+::: {#exr-pos-equivariance-pre-norm}
+#### A pre-norm block
+
+Show that layer normalisation applied to $\mathbf X$ is equivariant, and that the pre-norm block $\mathbf Y = \mathbf X +
+\operatorname{MHA}(\operatorname{LN}(\mathbf X))$, $\mathbf Z = \mathbf Y + \operatorname{FFN}(\operatorname{LN}(\mathbf
+Y))$ is equivariant.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Layer normalisation maps a row $\mathbf x$ to $\boldsymbol\gamma \odot (\mathbf x - \mu(\mathbf x)\mathbf 1)/\sigma(\mathbf
+x) + \boldsymbol\beta$, where the mean $\mu$ and standard deviation $\sigma$ are those of the $d$ entries of the row
+itself. It is a function applied to each row, hence equivariant (item 2 of @prp-pos-permutation-equivariance). Then
+$\mathbf X \mapsto \operatorname{MHA}(\operatorname{LN}(\mathbf X))$ is a composition of equivariant maps, the residual
+connection keeps equivariance, and the same holds for the second sublayer; composing the two gives the block.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a pre-norm block from a configuration and checks that a shuffled input gives the
+shuffled output.
+:::
+::::
+:::
+
+The examples said informally that a position-free model sees a multiset. The sixth exercise turns this into a statement
+about two sequences with the same tokens in different orders.
+
+::: {#exr-pos-equivariance-multiset}
+#### Same tokens, same outputs
+
+Let $\mathbf X$ and $\mathbf X'$ contain the same rows with the same multiplicities, and let $F$ be equivariant. Show that
+for every $t$ there is an $s$ with $\mathbf x'_t = \mathbf x_s$ and $F(\mathbf X')_t = F(\mathbf X)_s$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Since the multisets agree there is a bijection $\pi$ with $\mathbf x'_u = \mathbf x_{\pi(u)}$ for all $u$: match equal
+rows one to one. Then $\mathbf X' = \mathbf P\mathbf X$ for the permutation matrix of $\pi$, and $F(\mathbf X') = \mathbf
+P F(\mathbf X)$, whose row $t$ is $F(\mathbf X)_{\pi(t)}$. Take $s = \pi(t)$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: feeds "dog bites man" and "man bites dog" to a one-layer model without positional encoding
+built from a configuration, and matches the output vectors of each word across the two sentences.
+:::
+::::
+:::
+
+Pooling makes equivariance into invariance, so a classifier on a position-free encoder cannot use order. The seventh
+exercise proves this for any symmetric pooling, not only the mean.
+
+::: {#exr-pos-equivariance-symmetric-pooling}
+#### Symmetric pooling
+
+Let $\rho: \mathbb R^{n \times d} \to \mathbb R^{d}$ satisfy $\rho(\mathbf P\mathbf Y) = \rho(\mathbf Y)$ for every
+permutation matrix (the mean, the sum and the coordinate-wise maximum do). Show that $\rho \circ F$ is invariant for every
+equivariant $F$, and conclude that a classifier $c(\rho(F(\mathbf X)))$ assigns the same class to the two food sentences.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\rho(F(\mathbf P\mathbf X)) = \rho(\mathbf P F(\mathbf X)) = \rho(F(\mathbf X))$. The two food sentences have the same
+tokens, so the second is $\mathbf P\mathbf X$ for the first $\mathbf X$; the classifier receives the same vector and
+outputs the same class. The mean, sum and coordinate-wise maximum of the rows do not depend on their order, so they are
+symmetric.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: mean-pools the last hidden states of a model without positional encoding built from a
+configuration for the two food sentences and checks that the pooled vectors agree.
+:::
+::::
+:::
+
+The eighth exercise makes @exm-pos-equivariance-causal general. It shows that the causal mask is fixed by no
+reordering except the identity, so no causal model is equivariant in the sense of the proposition.
+
+::: {#exr-pos-equivariance-mask-fixed}
+#### The causal mask has no symmetry
+
+Let $\mathbf M$ be the causal mask, $M_{ts} = 0$ for $s \le t$ and $-\infty$ for $s > t$. Show that $\mathbf P\mathbf
+M\mathbf P^\top = \mathbf M$ only for $\mathbf P = \mathbf I$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$(\mathbf P\mathbf M\mathbf P^\top)_{ts} = M_{\pi(t)\pi(s)}$, so the equality says $\pi(s) \le \pi(t) \iff s \le t$ for all
+$t, s$: $\pi$ preserves order. An order-preserving bijection of $\{1, \dots, n\}$ is the identity: $\pi(1)$ must be the
+smallest value $1$, then $\pi(2) = 2$, and so on by induction. Hence $\mathbf P = \mathbf I$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the causal attention weights of a model built from a configuration and checks that
+they vanish above the diagonal, then shows that a shuffled input does not give the shuffled weights.
+:::
+::::
+:::
+
+A causal model without any positional encoding is therefore not blind to order. The ninth exercise shows that one causal
+head can even compute the position of each token exactly, from a distinguished first token.
+
+::: {#exr-pos-equivariance-causal-counts}
+#### A causal head can count
+
+Consider one causal head with $\mathbf W_Q = \mathbf 0$, so every allowed score is $0$, and values with $v_1 = 1$ for the
+first token (a start-of-sequence token) and $v_s = 0$ for the others. Show that the output at position $t$ is $1/t$, and
+explain why a later layer can then read off $t$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With the mask, position $t$ attends to $s = 1, \dots, t$, all with score $0$, so the weights are $1/t$ each and the output
+is $\frac1t\sum_{s=1}^t v_s = \frac1t$. The map $t \mapsto 1/t$ is injective, so a later layer receives a different number
+at each position; a feed-forward network can turn it into any function of $t$ on a bounded range of positions. A
+start-of-sequence token is what makes $v_1$ special; without any distinguished token, all values could coincide and the
+output would carry no position.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the first-layer attention output of a small causal model without positional encoding,
+trained from a configuration, and plots it against $1/t$.
+:::
+::::
+:::
+
+The last exercise proves the converse of the multiset statement: every equivariant map acts on each token through the
+token itself and the multiset of all tokens. It is the exact sense in which such a map "sees a bag of words".
+
+::: {#exr-pos-equivariance-characterisation}
+#### What an equivariant map can compute
+
+Let $F: \mathbb R^{n \times d} \to \mathbb R^{n \times d'}$ be equivariant. Show that there is a function $f$ with
+$F(\mathbf X)_t = f(\mathbf x_t, \{\!\{\mathbf x_1, \dots, \mathbf x_n\}\!\})$ for all $\mathbf X$ and $t$, where
+$\{\!\{\cdot\}\!\}$ is the multiset of rows.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Define $f(\mathbf x, S) = F(\mathbf X)_t$ for any $\mathbf X$ whose multiset of rows is $S$ and any $t$ with $\mathbf x_t
+= \mathbf x$. It must be shown that the value does not depend on the choice. Let $\mathbf X'$, $t'$ be another choice,
+with the same multiset and $\mathbf x'_{t'} = \mathbf x_t$. Build a bijection $\pi$ with $\pi(t') = t$ and $\mathbf x'_u
+= \mathbf x_{\pi(u)}$ for all $u$: first send $t'$ to $t$, then match the remaining rows, which form equal multisets
+because one copy of the same vector was removed from each. Then $\mathbf X' = \mathbf P\mathbf X$, and $F(\mathbf
+X')_{t'} = (\mathbf P F(\mathbf X))_{t'} = F(\mathbf X)_{\pi(t')} = F(\mathbf X)_t$. So $f$ is well defined, and
+$F(\mathbf X)_t = f(\mathbf x_t, \{\!\{\mathbf x_1, \dots, \mathbf x_n\}\!\})$ by construction.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: for a model without positional encoding built from a configuration, compares the output
+vector of one token across many shuffles of the same sentence and checks that it never changes.
+:::
+::::
+:::
+::::
+
+## Learned absolute positions
+
+The simplest way to break the symmetry is to give each position its own vector and add it to the token embedding, so
+that the same token at two positions enters the first layer as two different vectors. Bishop explains why the vectors
+are added rather than concatenated (concatenation would widen every later layer) and why they should be bounded and
+distinct [@bishop2024deeplearning, Sec. 12.1.9]. The original transformer fixes them as sinusoids
+(@def-sup-sinusoidal-positional-encoding); GPT models instead learn them, "optimized during the training process rather
+than being fixed or predefined" [@raschkaBuildLargeLanguage2025, Sec. 2.8]. The definition below names the learned
+version; it is what Su et al. call a "trainable absolute position encoding" [@suRoFormerEnhancedTransformer2021, Sec. 2.2].
+
+:::: {.statement-box}
+::: {#def-pos-learned-absolute}
+#### Learned absolute positional embedding
+
+Let $n_{\max}$ be the **maximum context length** of a model, $\mathcal V$ its vocabulary and $\mathbf W_{\text{tok}} \in
+\mathbb R^{V \times d}$ its token-embedding matrix, whose row $\mathbf e_v^\top$ embeds token $v$. A **learned absolute
+positional embedding** is a matrix $\mathbf W_{\text{pos}} \in \mathbb R^{n_{\max} \times d}$ of trainable parameters,
+with rows $\mathbf p_1^\top, \dots, \mathbf p_{n_{\max}}^\top$. For a sequence $x_{1:n}$ with $n \le n_{\max}$, the input
+to the first layer at position $t$ is
+$$\mathbf h_t^{(0)} = \mathbf e_{x_t} + \mathbf p_t, \qquad t = 1, \dots, n,$$
+and $\mathbf W_{\text{pos}}$ is trained by gradient descent together with the other parameters. No position information
+enters the model anywhere else. The sinusoidal encoding (@def-sup-sinusoidal-positional-encoding) is the fixed,
+untrained choice $\mathbf p_t = \mathrm{PE}_{t-1}$.
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example follows Raschka's illustration with very small sizes. It shows the addition itself and the fact that a
+repeated token is no longer repeated after it.
+
+::: {#exm-pos-learned-small}
+#### A four-position table
+
+Take $n_{\max} = 4$, $d = 3$, and suppose the token "fox" has $\mathbf e = (1, 1, 1)$ and the table has rows $\mathbf p_t
+= (t + 0.1, t + 0.2, t + 0.3)$, the values of Raschka's Figure 2.18 [@raschkaBuildLargeLanguage2025, Sec. 2.8]. The
+sequence "fox jumps over fox" gives $\mathbf h_1^{(0)} = (2.1, 2.2, 2.3)$ and $\mathbf h_4^{(0)} = (5.1, 5.2, 5.3)$ for the
+two occurrences of "fox", which the embedding layer alone mapped to the same vector.
+:::
+
+The second example counts the parameters of a real table. GPT-2 small has the configuration that Raschka uses throughout
+his book, so its numbers are taken from there.
+
+::: {#exm-pos-learned-gpt2}
+#### The table of GPT-2 small
+
+GPT-2 small has $n_{\max} = 1024$, $d = 768$ and $V = 50\,257$ [@raschkaBuildLargeLanguage2025, Sec. 4.1]. Its
+positional table has $1024 \times 768 = 786\,432$ parameters and its token table $50\,257 \times 768 = 38\,597\,376$, so
+the positions cost about $2\%$ of the embeddings and about $0.6\%$ of the model's $124$ million parameters.
+:::
+
+Bishop lists what a good positional encoding should be. The third example checks the learned table against his list and
+against the two naive encodings he rejects.
+
+::: {#exm-pos-learned-desiderata}
+#### Bishop's requirements
+
+Bishop asks for "a unique representation for each position", boundedness, generalisation "to longer sequences", and a
+consistent way to express the number of steps between two positions [@bishop2024deeplearning, Sec. 12.1.9]. Encoding
+position $t$ by the number $t$ is unique but unbounded; encoding it by $t/n$ is bounded but not unique, since it depends
+on $n$. A learned table is bounded (it is a finite table) and unique if its rows differ, but it says nothing about
+positions beyond $n_{\max}$ and nothing explicit about the distance between positions.
+:::
+
+The fourth example connects the definition to the previous unit. Once the rows of the table differ, the model is no
+longer permutation-equivariant, which is the purpose of the table.
+
+::: {#exm-pos-learned-breaks-symmetry}
+#### Symmetry is broken
+
+For the two-token input of @exm-pos-equivariance-two-tokens, add $\mathbf p_1 = 0.5$ and $\mathbf p_2 = 0$. The inputs
+become $(1.5, 0)$ for "$1, 0$" and $(0.5, 1)$ for "$0, 1$". With $\mathbf W_Q = \mathbf W_K = \mathbf W_V = 1$, the first
+gives outputs $(1.36, 0.75)$ and the second $(0.78, 0.81)$ (scores $\mathbf h_t\mathbf h_s$, then the softmax): the second
+is not the first reversed, so the token order now matters. This is Bishop's remark that "the tokens are no longer
+invariant under a permutation, which is the purpose of a positional encoding" [@bishop2024deeplearning, Sec. 12.1.9].
+:::
+
+The sinusoidal encoding of Fundamentals of Machine Learning is the fixed alternative to a learned table. The fifth example
+writes the first two rows of it for a tiny width, using the convention $\mathbf p_t = \mathrm{PE}_{t-1}$ of the
+definition.
+
+::: {#exm-pos-learned-sinusoidal}
+#### The sinusoidal rows as a fixed table
+
+For $d = 4$, @def-sup-sinusoidal-positional-encoding gives $\mathbf p_1 = \mathrm{PE}_0 = (0, 1, 0, 1)$ and $\mathbf p_2 =
+\mathrm{PE}_1 = (0.841, 0.540, 0.010, 1.000)$. The same formula gives a row for every position, so the sinusoidal table
+has no $n_{\max}$; it has no parameters either. Vaswani et al. found the two choices to perform similarly, as Press et
+al. recall [@pressTrainShortTest2021, Sec. 2.1].
+:::
+
+The sixth example states the limitation that motivates the rest of the section. A learned table has nothing to say about
+positions it does not contain.
+
+::: {#exm-pos-learned-no-extrapolation}
+#### Beyond the table
+
+A model with $n_{\max} = 1024$ has no row $\mathbf p_{1025}$, so a sequence of $1025$ tokens cannot even be embedded: the
+input $\mathbf h_{1025}^{(0)}$ is undefined. Press et al. note that "the learned positional embedding approach does not
+have a way to encode positions greater than $L$; it therefore has no ability to extrapolate" [@pressTrainShortTest2021,
+Sec. 2.1], and Bishop concludes that learned encodings suit inputs whose length is "relatively constant during both
+training and inference" [@bishop2024deeplearning, Sec. 12.1.9].
+:::
+
+Adding positions to tokens mixes the two inside the attention scores. The seventh example expands a first-layer score
+into four terms, the decomposition Su et al. start from.
+
+::: {#exm-pos-learned-four-terms}
+#### Four terms in a score
+
+With $\mathbf h_t^{(0)} = \mathbf e_t + \mathbf p_t$ (writing $\mathbf e_t$ for $\mathbf e_{x_t}$) and $\mathbf B =
+\mathbf W_Q\mathbf W_K^\top$, the unscaled score of query $t$ and key $s$ is
+$$\mathbf e_t^\top\mathbf B\mathbf e_s + \mathbf e_t^\top\mathbf B\mathbf p_s + \mathbf p_t^\top\mathbf B\mathbf e_s +
+\mathbf p_t^\top\mathbf B\mathbf p_s$$
+[@suRoFormerEnhancedTransformer2021, Eq. 6]: content with content, content with the key's position, the query's position
+with content, and position with position. Each position term depends on $t$ and $s$ separately, not only on $t - s$.
+:::
+
+Adding two vectors might seem to corrupt the token information. The eighth example gives Bishop's reason why it does not,
+in numbers for the width of GPT-2 small.
+
+::: {#exm-pos-learned-near-orthogonal}
+#### Nearly orthogonal in high dimension
+
+Bishop's intuition is that "two randomly chosen uncorrelated vectors tend to be nearly orthogonal in spaces of high
+dimensionality" [@bishop2024deeplearning, Sec. 12.1.9]. For independent standard Gaussian vectors in $\mathbb R^d$, the
+cosine of their angle has standard deviation close to $1/\sqrt d$, which is $0.036$ for $d = 768$; a token vector and a
+position vector drawn this way overlap by a few percent, and a linear layer can separate them.
+:::
+
+Each row of the table is trained only by the tokens that occupy its position. The ninth example follows the gradient
+and draws the consequence for rows that are rarely used.
+
+::: {#exm-pos-learned-gradient}
+#### Which rows are trained
+
+The loss depends on $\mathbf p_t$ only through $\mathbf h_t^{(0)}$, so its gradient with respect to $\mathbf p_t$ is the
+gradient with respect to $\mathbf h_t^{(0)}$, summed over the sequences of the batch that have a token at position $t$.
+If training documents are short and padded, the rows near $n_{\max}$ receive few or no updates; packing documents into
+full-length sequences, as is usual in pretraining, trains every row in every step.
+:::
+
+The last example prices a learned table at the context lengths of current models. The widths are those of SmolLM2-135M,
+which reads its positions differently, by the rotary method of the next unit.
+
+::: {#exm-pos-learned-long-context}
+#### A long table
+
+The configuration file of SmolLM2-135M gives $d = 576$ and a maximum of $8192$ positions. A learned table of that size
+would hold $8192 \times 576 = 4\,718\,592$ parameters, about $3.5\%$ of the model's $135$ million, and every position up to
+$8192$ would need training data. The model has no such table: its positions enter through rotations of queries and keys,
+which have no parameters at all.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise is a direct count. It uses the configuration of the language model of Press et al., which they train
+at several context lengths.
+
+::: {#exr-pos-learned-count}
+#### Counting the table
+
+Press et al. use a model with $16$ layers of width $d = 1024$ [@pressTrainShortTest2021, Sec. 2.1]. How many parameters
+would a learned table add for $n_{\max} = 512$ and for $n_{\max} = 3072$, two of the training lengths in their
+experiments [@pressTrainShortTest2021, Sec. 4.1]?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$n_{\max} d$ parameters: $512 \times 1024 = 524\,288$ and $3072 \times 1024 = 3\,145\,728$. The table grows linearly in the
+context length, independently of the depth.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds two models with learned positions from configurations with these widths and context
+lengths and reads the parameter count of their position tables from the architecture summary.
+:::
+::::
+:::
+
+The second exercise makes the remark about gradients exact. It is the reason why positions beyond the training length
+are not merely bad but untouched.
+
+::: {#exr-pos-learned-untrained-rows}
+#### Untrained rows
+
+Show that if no training sequence is longer than $L < n_{\max}$, gradient descent never changes the rows $\mathbf p_t$
+with $t > L$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For a sequence of length $n \le L$ the forward pass reads only $\mathbf p_1, \dots, \mathbf p_n$, so the loss of that
+sequence is a function that does not involve $\mathbf p_t$ for $t > n$, and its partial derivatives in those entries are
+zero. The gradient of a batch is a sum of such gradients, hence zero in the rows $t > L$, and every update leaves those
+rows at their initial values. Weight decay is the one exception: it shrinks them towards zero, which still carries no
+information about position.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: trains a small model with learned positions from a configuration on sequences of length 64 with
+$n_{\max} = 128$, and compares rows 65 to 128 of the table before and after training.
+:::
+::::
+:::
+
+Bishop compares adding the position vector with concatenating it. The third exercise is his Exercise 12.9, which shows
+that a linear layer cannot tell the two apart in kind.
+
+::: {#exr-pos-learned-concatenation}
+#### Bishop's Exercise 12.9
+
+Let a token vector $\mathbf x \in \mathbb R^d$ be concatenated with a position vector $\mathbf e \in \mathbb R^{d'}$. Show
+that multiplying $(\mathbf x; \mathbf e)$ by a matrix gives the sum of a linearly transformed token and a linearly
+transformed position [@bishop2024deeplearning, Exercise 12.9].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Split the matrix $\mathbf W \in \mathbb R^{m \times (d + d')}$ into its first $d$ columns $\mathbf W_1$ and its last $d'$
+columns $\mathbf W_2$. Then $\mathbf W(\mathbf x; \mathbf e) = \mathbf W_1\mathbf x + \mathbf W_2\mathbf e$ by the block
+rule of matrix multiplication. With $\mathbf W_1 = \mathbf I$ and $\mathbf p = \mathbf W_2\mathbf e$ this is the additive
+form $\mathbf x + \mathbf p$; the difference is only that concatenation lets the first layer choose $\mathbf W_1$ and
+$\mathbf W_2$ separately, at the cost of a wider input.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: compares, on a small model built from a configuration, the first-layer queries computed from an
+added position vector and from a concatenated one with matching weights.
+:::
+::::
+:::
+
+The sinusoidal encoding has the property that a shift of position is a fixed linear map, which Fundamentals of Machine
+Learning proves with sines and cosines. The fourth exercise, the second half of Bishop's Exercise 12.10, shows that
+sines alone lose it.
+
+::: {#exr-pos-learned-sine-only}
+#### Sines alone are not enough
+
+For one frequency $\omega > 0$, suppose an encoding uses only $p(t) = \sin\omega t$. Show that there is an offset $k$ for
+which no number $a_k$ satisfies $\sin\omega(t + k) = a_k\sin\omega t$ for all integers $t$
+[@bishop2024deeplearning, Exercise 12.10].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+At $t = 0$ the identity reads $\sin\omega k = a_k \cdot 0 = 0$, so it can hold only if $\omega k \in \pi\mathbb Z$. Choose
+$k = 1$ if $\omega \notin \pi\mathbb Z$. If $\omega \in \pi\mathbb Z$, then $\sin\omega t = 0$ for every integer $t$ and
+the encoding is identically zero, so it carries no position at all. Either way, a sine-only encoding does not turn shifts
+into linear maps; with the cosine added, the rotation of the Fundamentals of Machine Learning exercise does.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: reads the fixed sinusoidal table of a model built from a configuration with sinusoidal positions
+and fits the best linear map from row $t$ to row $t + 1$, with and without the cosine columns.
+:::
+::::
+:::
+
+Learned positions do break the symmetry of the previous unit, but only if the rows differ. The fifth exercise proves
+both directions of this for the input layer.
+
+::: {#exr-pos-learned-distinct-rows}
+#### When the input layer is equivariant
+
+Show that the input map $\mathbf X \mapsto \mathbf X + \mathbf W_{\text{pos}}[1{:}n]$, which adds $\mathbf p_t$ to row
+$t$, is permutation-equivariant if and only if $\mathbf p_1 = \dots = \mathbf p_n$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Write $\mathbf E$ for the matrix with rows $\mathbf p_1^\top, \dots, \mathbf p_n^\top$. Equivariance asks $\mathbf
+P\mathbf X + \mathbf E = \mathbf P(\mathbf X + \mathbf E)$, that is $\mathbf E = \mathbf P\mathbf E$, for every
+permutation matrix. If all rows are equal, permuting them changes nothing. Conversely, if $\mathbf p_t \ne \mathbf p_s$,
+the transposition of $t$ and $s$ gives $(\mathbf P\mathbf E)_t = \mathbf p_s \ne \mathbf p_t$, so $\mathbf P\mathbf E \ne
+\mathbf E$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: initialises a model built from a configuration with a constant position table, checks that it is
+equivariant on a shuffled input, then repeats with the trained table.
+:::
+::::
+:::
+
+The four-term decomposition raises the question of which terms can depend on the offset alone. The sixth exercise
+answers it for one sinusoidal frequency, where the position-position term turns out to be relative only for special
+matrices $\mathbf B$.
+
+::: {#exr-pos-learned-sinusoid-term}
+#### A relative position term
+
+Let $d = 2$ and $\mathbf p_t = (\sin\omega t, \cos\omega t)$. Show that $\mathbf p_t^\top\mathbf p_s = \cos\omega(t -
+s)$, and that with $\mathbf B = \operatorname{diag}(1, 0)$ the term $\mathbf p_t^\top\mathbf B\mathbf p_s$ is not a
+function of $t - s$ when $\omega \notin \pi\mathbb Z$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mathbf p_t^\top\mathbf p_s = \sin\omega t\sin\omega s + \cos\omega t\cos\omega s = \cos\omega(t - s)$ by the addition
+formula. With $\mathbf B = \operatorname{diag}(1, 0)$ the term is $\sin\omega t\sin\omega s = \frac12[\cos\omega(t - s) -
+\cos\omega(t + s)]$. At offset $0$ it equals $\sin^2\omega t$, which is $0$ at $t = 0$ and $\sin^2\omega$ at $t = 1$; the
+latter is nonzero when $\omega \notin \pi\mathbb Z$. Two pairs with the same offset give different values, so the term
+is not a function of $t - s$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the first-layer scores of a model with sinusoidal positions and zero token embeddings,
+built from a configuration, and checks whether they are constant along diagonals.
+:::
+::::
+:::
+
+A learned table can do more than a fixed one. The seventh exercise shows that, through the position-position term, it can
+produce any score bias that is linear in the offset, using only two coordinates.
+
+::: {#exr-pos-learned-linear-bias}
+#### A bias linear in the offset
+
+Let $\lambda > 0$ and $B_{ts} = -\lambda(t - s)$ for $1 \le s, t \le n_{\max}$. Show that $\mathbf B$ has rank at most $2$,
+and find position vectors in $\mathbb R^2$ and a $2 \times 2$ matrix $\mathbf C$ with $\mathbf p_t^\top\mathbf C\mathbf
+p_s = B_{ts}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mathbf B = -\lambda(\mathbf t\mathbf 1^\top - \mathbf 1\mathbf t^\top)$ with $\mathbf t = (1, 2, \dots,
+n_{\max})^\top$, a difference of two rank-one matrices, so $\operatorname{rank}\mathbf B \le 2$. Take $\mathbf p_t = (1,
+t)$ and $\mathbf C = \begin{pmatrix} 0 & \lambda \\ -\lambda & 0 \end{pmatrix}$: then $\mathbf p_t^\top\mathbf C\mathbf p_s
+= \lambda s - \lambda t = B_{ts}$. In a model, $\mathbf C$ is a block of $\mathbf W_Q\mathbf W_K^\top/\sqrt{d_k}$, which
+has rank at most $d_k$, so a head can realise it; but only for $t, s \le n_{\max}$, the positions the table contains.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: sets the position table and the first-layer projections of a model built from a
+configuration as in the solution and reads the resulting scores for zero token embeddings.
+:::
+::::
+:::
+
+The eighth exercise proves the computation behind Bishop's near-orthogonality argument. It is his Exercise 12.4 together
+with the length of a Gaussian vector, which fix the scale of the cosine.
+
+::: {#exr-pos-learned-orthogonality}
+#### Random vectors in high dimension
+
+Let $\mathbf a, \mathbf b \in \mathbb R^d$ be independent with independent standard normal entries. Show that
+$\mathbb E[(\mathbf a^\top\mathbf b)^2] = d$ [@bishop2024deeplearning, Exercise 12.4] and $\mathbb E\|\mathbf a\|^2 = d$,
+and explain why the cosine of their angle is of order $1/\sqrt d$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mathbb E[(\mathbf a^\top\mathbf b)^2] = \sum_{i,j}\mathbb E[a_ia_j]\mathbb E[b_ib_j] = \sum_i 1 \cdot 1 = d$, since
+$\mathbb E[a_ia_j] = \delta_{ij}$. Also $\mathbb E\|\mathbf a\|^2 = \sum_i\mathbb E[a_i^2] = d$, with variance $2d$, so
+$\|\mathbf a\|^2/d \to 1$ in probability and $\|\mathbf a\|\|\mathbf b\| \approx d$. The cosine $\mathbf a^\top\mathbf
+b/(\|\mathbf a\|\|\mathbf b\|)$ is then close to $\mathbf a^\top\mathbf b/d$, whose root mean square is $\sqrt d/d =
+1/\sqrt d$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: reads the token and position tables of a small model with learned positions trained from a
+configuration and compares the cosines between token rows and position rows with $1/\sqrt d$.
+:::
+::::
+:::
+
+Long texts are processed by a model with a learned table in windows of length $L \le n_{\max}$. The ninth exercise
+computes the average context a prediction then has, the quantity Press et al. use to compare training lengths.
+
+::: {#exr-pos-learned-window-context}
+#### Context under non-overlapping windows
+
+A text is cut into non-overlapping windows of $L$ tokens, and the token at place $j$ of a window is predicted from the
+$j$ tokens up to and including it. Show that the average context over a window is $(L + 1)/2$
+[@pressTrainShortTest2021, Sec. 2.1], and compute it for $L = 1024$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The contexts are $1, 2, \dots, L$, with mean $\frac1L\cdot\frac{L(L + 1)}2 = \frac{L + 1}2$. For $L = 1024$ the average
+context is $512.5$ tokens, half the window, which is why a model that can read beyond its training window gains even when
+the text is split.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #12, #9: scores a long text with a pinned model in non-overlapping windows and reports the average
+context length together with the per-token log-probabilities.
+:::
+::::
+:::
+
+The last exercise explains why relative methods do not simply add better vectors. It shows that if every first-layer
+score is to depend on the positions only through their offset, whatever the tokens, then added positions must drop out
+of the score entirely.
+
+::: {#exr-pos-learned-no-relative}
+#### Added positions cannot be exactly relative
+
+Let $\mathbf B \in \mathbb R^{d \times d}$, let the differences of token embeddings $\mathbf e_v - \mathbf e_{v'}$ span
+$\mathbb R^d$, and suppose that for all tokens $v, v'$ the score $f(t, s) = (\mathbf e_v + \mathbf p_t)^\top\mathbf
+B(\mathbf e_{v'} + \mathbf p_s)$ depends on $(t, s) \in \{1, \dots, n_{\max}\}^2$ only through $t - s$, with
+$n_{\max} \ge 2$. Show that $\mathbf B^\top(\mathbf p_t - \mathbf p_1) = \mathbf 0$ and $\mathbf B(\mathbf p_s - \mathbf
+p_1) = \mathbf 0$ for all $t, s$, so that $f(t, s) = f(1, 1)$: the score ignores position.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+First a lemma: if $\varphi(t) = g(t - s)$ for all $t, s \in \{1, \dots, n_{\max}\}$, then $\varphi$ is constant. Indeed,
+for $t = n_{\max}$ the offsets $n_{\max} - s$ cover $\{0, \dots, n_{\max} - 1\}$, so $g$ equals $\varphi(n_{\max})$ there;
+for $t = 1$ they cover $\{1 - n_{\max}, \dots, 0\}$, so $g$ equals $\varphi(1)$ there; both sets contain $0$, so $g$ is
+one constant on all offsets and so is $\varphi$.
+
+Fix tokens $v$, $v'$, $v''$. The difference of the scores with key tokens $v'$ and $v''$ is $(\mathbf e_v + \mathbf
+p_t)^\top\mathbf B(\mathbf e_{v'} - \mathbf e_{v''})$, a function of $t$ alone, and by hypothesis a function of $t - s$
+alone; by the lemma it is constant in $t$. Hence $(\mathbf p_t - \mathbf p_1)^\top\mathbf B(\mathbf e_{v'} - \mathbf
+e_{v''}) = 0$ for all $v', v''$, and since these differences span $\mathbb R^d$, $\mathbf B^\top(\mathbf p_t - \mathbf
+p_1) = \mathbf 0$. The same argument with the query tokens varied gives $\mathbf B(\mathbf p_s - \mathbf p_1) = \mathbf
+0$. Then $f(t, s) = (\mathbf e_v + \mathbf p_1)^\top\mathbf B(\mathbf e_{v'} + \mathbf p_s) = (\mathbf e_v + \mathbf
+p_1)^\top\mathbf B(\mathbf e_{v'} + \mathbf p_1) = f(1, 1)$, using first $\mathbf p_t^\top\mathbf B = \mathbf
+p_1^\top\mathbf B$ and then $\mathbf B\mathbf p_s = \mathbf B\mathbf p_1$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the first-layer scores of a small model with learned positions trained from a
+configuration and measures how far they are from being constant along diagonals.
+:::
+::::
+:::
+::::
+
+## Rotary position embedding
+
+The last exercise of the previous unit shows that adding position vectors cannot make attention scores depend on the
+offset alone. Su et al. ask for exactly that property, that the score be a function $g(\mathbf x_t, \mathbf x_s, t - s)$ of
+the two contents and their offset [@suRoFormerEnhancedTransformer2021, Sec. 3.1, Eq. 11], and obtain it by multiplying
+instead of adding: the query and the key are rotated by angles proportional to their positions, so that the angle between
+them changes with the offset only. The definition below is their general form [@suRoFormerEnhancedTransformer2021, Sec.
+3.2.2, Eqs. 14-15], with the frequencies indexed from $0$ as in their Section 3.3.
+
+:::: {.statement-box}
+::: {#def-pos-rope}
+#### Rotary position embedding
+
+Let $d_k$ be even and $b > 1$ (the **base**; Su et al. take $b = 10\,000$). The **rotary frequencies** are $\theta_c =
+b^{-2c/d_k}$, $c = 0, \dots, d_k/2 - 1$. For $\varphi \in \mathbb R$ let $\mathbf R(\varphi) = \begin{pmatrix}
+\cos\varphi & -\sin\varphi \\ \sin\varphi & \cos\varphi \end{pmatrix}$, and for an integer $t$ let
+$$\mathbf R_t = \operatorname{diag}\big(\mathbf R(t\theta_0), \mathbf R(t\theta_1), \dots, \mathbf R(t\theta_{d_k/2 -
+1})\big) \in \mathbb R^{d_k \times d_k},$$
+the block-diagonal matrix that rotates coordinates $(2c + 1, 2c + 2)$ by the angle $t\theta_c$. A head uses **rotary
+position embedding (RoPE)** if no position vector is added to its input and its score for query position $t$ and key
+position $s$ is
+$$\frac{(\mathbf R_t\mathbf q_t)^\top(\mathbf R_s\mathbf k_s)}{\sqrt{d_k}},$$
+with the values $\mathbf v_s$ left unrotated; the softmax and the weighted sum are those of
+@def-sup-scaled-dot-product-attention. Every head of every layer applies the same $\mathbf R_t$.
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+With $d_k = 2$ there is one pair and one frequency, $\theta_0 = 1$ for any base. The first example rotates one query
+through the first four positions, which is the whole of RoPE in two dimensions.
+
+::: {#exm-pos-rope-two-dimensions}
+#### One pair
+
+For $\mathbf q = (1, 0)$ and $\theta_0 = 1$, $\mathbf R_t\mathbf q = (\cos t, \sin t)$: $(1, 0)$ at $t = 0$, $(0.540,
+0.841)$ at $t = 1$, $(-0.416, 0.909)$ at $t = 2$ and $(-0.990, 0.141)$ at $t = 3$. In complex notation this is $q\,e^{\mathrm
+i t\theta_0}$, Su et al.'s two-dimensional solution $f_q(\mathbf x_m, m) = (\mathbf W_q\mathbf x_m)e^{\mathrm im\theta}$
+[@suRoFormerEnhancedTransformer2021, Sec. 3.2.1, Eq. 12].
+:::
+
+With four coordinates there are two frequencies, and the base enters. The second example writes $\mathbf R_1$ in full for
+the base of Su et al.
+
+::: {#exm-pos-rope-four-dimensions}
+#### Two pairs
+
+For $d_k = 4$ and $b = 10\,000$, $\theta_0 = 1$ and $\theta_1 = 10\,000^{-1/2} = 0.01$, so
+$$\mathbf R_1 = \begin{pmatrix} 0.540 & -0.841 & 0 & 0 \\ 0.841 & 0.540 & 0 & 0 \\ 0 & 0 & 1.000 & -0.010 \\ 0 & 0 &
+0.010 & 1.000 \end{pmatrix}.$$
+The first pair turns by one radian per position, the second by a hundredth of a radian.
+:::
+
+The third example draws the rotations. A head with $d_k = 8$ has four frequencies, $1$, $0.1$, $0.01$ and $0.001$, and the
+figure shows the first two acting on the same pair of coordinates.
+
+::: {#exm-pos-rope-figure}
+#### Fast and slow pairs
+
+![The same two-coordinate query rotated by RoPE at positions $t = 0, \dots, 7$ (red at $t = 0$), for the fastest pair
+$\theta_0 = 1$ and the next one $\theta_1 = 0.1$ of a head with $d_k = 8$ and base $10\,000$. The fast pair wraps around
+the circle in about six positions; the slow pair turns by $0.7$ radian in eight.](figures/pos-rope-rotation.svg){#fig-pos-rope-rotation width=90%}
+
+As @fig-pos-rope-rotation shows, the length of each pair never changes, only its direction. Fast pairs distinguish
+neighbouring positions; slow pairs change little over a short window and so carry coarse position.
+:::
+
+Rotations preserve length. The fourth example states the consequence Su et al. point out, that RoPE never rescales queries
+or keys, whatever the position.
+
+::: {#exm-pos-rope-norm}
+#### Lengths are preserved
+
+Each block $\mathbf R(t\theta_c)$ is a rotation, so $\|\mathbf R_t\mathbf q\|^2 = \sum_c\|\mathbf R(t\theta_c)\mathbf
+q_{(c)}\|^2 = \sum_c\|\mathbf q_{(c)}\|^2 = \|\mathbf q\|^2$, where $\mathbf q_{(c)}$ is pair $c$ of $\mathbf q$. Su et al.
+note that $\mathbf R_t$ is orthogonal, "which ensures stability during the process of encoding position information"
+[@suRoFormerEnhancedTransformer2021, Sec. 3.2.2]. An added position vector, by contrast, changes the length of the input
+by an amount that depends on the position.
+:::
+
+The matrix $\mathbf R_t$ is mostly zeros, and multiplying by it as a dense matrix would waste work. The fifth example is
+Su et al.'s elementwise form, which is how the rotation is computed.
+
+::: {#exm-pos-rope-elementwise}
+#### Without the matrix
+
+For $\mathbf x \in \mathbb R^{d_k}$,
+$$\mathbf R_t\mathbf x = \mathbf x \odot (\cos t\theta_0, \cos t\theta_0, \dots, \cos t\theta_{d_k/2 - 1}) + (-x_2, x_1,
+-x_4, x_3, \dots) \odot (\sin t\theta_0, \sin t\theta_0, \dots)$$
+[@suRoFormerEnhancedTransformer2021, Sec. 3.4.2, Eq. 34], with each cosine and sine repeated twice. This costs $2d_k$
+multiplications and $d_k$ additions instead of the $d_k^2$ multiplications of a dense product, and the cosines and sines
+of each position can be computed once and shared by all heads and layers.
+:::
+
+The frequencies form a geometric sequence, so the wavelengths $2\pi/\theta_c$ range over several orders of magnitude.
+The sixth example computes them for the head dimension of the language model of Press et al.
+
+::: {#exm-pos-rope-wavelengths}
+#### Wavelengths for $d_k = 128$
+
+Press et al.'s model has width $1024$ and $8$ heads [@pressTrainShortTest2021, Sec. 2.1], so $d_k = 128$. With $b =
+10\,000$ the wavelengths are $2\pi\cdot 10\,000^{2c/128}$: $6.28$ positions for $c = 0$, $7.26$ for $c = 1$, and
+$2\pi/\theta_{63} = 54\,410$ positions for the slowest pair, $\theta_{63} = 1.15 \times 10^{-4}$. The fastest pairs repeat
+many times in a context of a thousand tokens; the slowest turn by less than one radian in $8000$ tokens.
+:::
+
+The base is a design choice, and current models change it. The seventh example reads it from the configuration of
+SmolLM2-135M and computes what it means for the slowest pair.
+
+::: {#exm-pos-rope-smollm2}
+#### The configuration of SmolLM2-135M
+
+The configuration file of SmolLM2-135M gives $d = 576$, $h = 9$ heads, so $d_k = 64$, a base (`rope_theta`) of $100\,000$
+and at most $8192$ positions. Then $\theta_{31} = 100\,000^{-62/64} = 1.43 \times 10^{-5}$: the slowest pair turns by
+$8192 \times 1.43 \times 10^{-5} = 0.117$ radian over the whole context, and its wavelength is about $438\,000$ positions.
+With $b = 10\,000$ the same pair would turn by $1.09$ radians.
+:::
+
+RoPE leaves the values alone. The eighth example follows Press et al.'s observation of what that implies for the outputs
+of a layer.
+
+::: {#exm-pos-rope-values}
+#### No position in the values
+
+The output of a RoPE head at position $t$ is $\sum_s\alpha_{ts}\mathbf v_s$ with $\mathbf v_s = \mathbf W_V^\top\mathbf
+x_s$: position decides the weights, but no position vector is mixed into what is averaged. Press et al. describe the rotary
+method as injecting "position information into the model at every layer, not just at the initial one", while adding "no
+position information to the values" [@pressTrainShortTest2021, Sec. 2.2], and they suspect that this separation helps
+extrapolation.
+:::
+
+RoPE adds computation in every head of every layer, and the ninth example measures how much. The numbers are those of
+SmolLM2-135M, whose keys and values have fewer heads than its queries.
+
+::: {#exm-pos-rope-cost}
+#### What the rotation costs
+
+SmolLM2-135M has $9$ query heads and $3$ key-value heads of dimension $64$, so each token rotates $576$ query and $192$ key
+coordinates per layer. By @exm-pos-rope-elementwise that is about $3 \times 768 = 2304$ floating-point operations, against
+$576 \times 576 + 2 \times 576 \times 192 = 552\,960$ multiply-adds for the three projections: about $0.4\%$ of the
+projection work, and nothing for the values.
+:::
+
+Implementations do not all pair the same coordinates. The last example compares the layout of the definition with the
+"half-split" layout, and shows that the difference is a fixed reordering of coordinates.
+
+::: {#exm-pos-rope-half-split}
+#### Interleaved and half-split layouts
+
+The definition rotates coordinates $(1, 2)$, $(3, 4)$, and so on. The configuration file of SmolLM2-135M sets
+`rope_interleaved` to `false`, which selects the layout that rotates coordinate $c + 1$ with coordinate $c + 1 + d_k/2$ by
+$t\theta_c$. If $\boldsymbol\Pi$ is the permutation matrix that sends coordinate $2c + 1$ to $c + 1$ and $2c + 2$ to $c + 1
++ d_k/2$, the half-split rotation is $\boldsymbol\Pi\mathbf R_t\boldsymbol\Pi^\top$. Since the projections are learned, a
+model trained with one layout is a model of the other with the columns of $\mathbf W_Q$ and $\mathbf W_K$ reordered by
+$\boldsymbol\Pi$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise applies the definition to one vector. It repeats @exm-pos-rope-four-dimensions at a later position.
+
+::: {#exr-pos-rope-apply}
+#### Rotating a query
+
+For $d_k = 4$, $b = 10\,000$ and $\mathbf q = (1, 0, 1, 0)$, compute $\mathbf R_2\mathbf q$ and check that its length is
+$\|\mathbf q\|$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\theta_0 = 1$ and $\theta_1 = 0.01$, so the pairs are rotated by $2$ and $0.02$ radians: $\mathbf R_2\mathbf q = (\cos 2,
+\sin 2, \cos 0.02, \sin 0.02) = (-0.416, 0.909, 1.000, 0.020)$. Its squared length is $\cos^2 2 + \sin^2 2 + \cos^2 0.02
++ \sin^2 0.02 = 2 = \|\mathbf q\|^2$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: builds a one-head RoPE model with $d_k = 4$ from a configuration, sets its query projection to
+produce $\mathbf q$, and reads the rotated query at position 2.
+:::
+::::
+:::
+
+The second exercise proves the property used in @exm-pos-rope-norm. It is the reason why RoPE is called a rotation and
+not merely a position-dependent linear map.
+
+::: {#exr-pos-rope-orthogonal}
+#### $\mathbf R_t$ is a rotation
+
+Show that $\mathbf R_t^\top\mathbf R_t = \mathbf I$ and $\det\mathbf R_t = 1$ for every integer $t$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For one block, $\mathbf R(\varphi)^\top\mathbf R(\varphi) = \begin{pmatrix} \cos^2\varphi + \sin^2\varphi & 0 \\ 0 &
+\sin^2\varphi + \cos^2\varphi \end{pmatrix} = \mathbf I$ and $\det\mathbf R(\varphi) = \cos^2\varphi + \sin^2\varphi = 1$.
+The transpose and the product of block-diagonal matrices are computed block by block, so $\mathbf R_t^\top\mathbf R_t =
+\operatorname{diag}(\mathbf I, \dots, \mathbf I) = \mathbf I$, and the determinant of a block-diagonal matrix is the
+product of the blocks' determinants, $1$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the rotated queries of a RoPE model built from a configuration at many positions and
+checks that their norms equal those of the unrotated queries.
+:::
+::::
+:::
+
+The rotations are indexed by integers, and the third exercise shows that they compose like integers do. This is the
+algebra behind every later statement of the section.
+
+::: {#exr-pos-rope-group}
+#### Composing rotations
+
+Show that $\mathbf R(\alpha)\mathbf R(\beta) = \mathbf R(\alpha + \beta)$, and deduce that $\mathbf R_0 = \mathbf I$,
+$\mathbf R_t\mathbf R_s = \mathbf R_{t+s}$ and $\mathbf R_t^{-1} = \mathbf R_t^\top = \mathbf R_{-t}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$$\mathbf R(\alpha)\mathbf R(\beta) = \begin{pmatrix} \cos\alpha\cos\beta - \sin\alpha\sin\beta & -\cos\alpha\sin\beta -
+\sin\alpha\cos\beta \\ \sin\alpha\cos\beta + \cos\alpha\sin\beta & -\sin\alpha\sin\beta + \cos\alpha\cos\beta
+\end{pmatrix} = \mathbf R(\alpha + \beta)$$
+by the addition formulas. Block by block, $\mathbf R_t\mathbf R_s$ has blocks $\mathbf R(t\theta_c)\mathbf R(s\theta_c)
+= \mathbf R((t + s)\theta_c)$, so it is $\mathbf R_{t+s}$. $\mathbf R_0$ has blocks $\mathbf R(0) = \mathbf I$. Then
+$\mathbf R_t\mathbf R_{-t} = \mathbf R_0 = \mathbf I$ gives $\mathbf R_t^{-1} = \mathbf R_{-t}$, and $\mathbf
+R(\varphi)^\top = \mathbf R(-\varphi)$ (cosine is even, sine odd) gives $\mathbf R_t^\top = \mathbf R_{-t}$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: reads the cosine and sine tables of a RoPE model built from a configuration and checks the
+composition rule on positions 3, 4 and 7.
+:::
+::::
+:::
+
+The fourth exercise derives the elementwise formula of @exm-pos-rope-elementwise. It is the version every implementation
+uses.
+
+::: {#exr-pos-rope-elementwise}
+#### Su et al.'s Equation 34
+
+Show that $\mathbf R_t\mathbf x = \mathbf x \odot \mathbf c_t + \tilde{\mathbf x} \odot \mathbf s_t$, where $\mathbf c_t$
+and $\mathbf s_t$ repeat each $\cos t\theta_c$ and $\sin t\theta_c$ twice and $\tilde{\mathbf x} = (-x_2, x_1, -x_4, x_3,
+\dots)$ [@suRoFormerEnhancedTransformer2021, Sec. 3.4.2, Eq. 34].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Pair $c$ of $\mathbf R_t\mathbf x$ is $\mathbf R(t\theta_c)(x_{2c+1}, x_{2c+2})^\top = (x_{2c+1}\cos t\theta_c -
+x_{2c+2}\sin t\theta_c,\ x_{2c+2}\cos t\theta_c + x_{2c+1}\sin t\theta_c)$. The cosine parts are coordinates $2c + 1$,
+$2c + 2$ of $\mathbf x \odot \mathbf c_t$; the sine parts are coordinates $2c + 1$, $2c + 2$ of $\tilde{\mathbf x} \odot
+\mathbf s_t$, since $\tilde x_{2c+1} = -x_{2c+2}$ and $\tilde x_{2c+2} = x_{2c+1}$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: compares the rotated keys returned by a RoPE model built from a configuration with the
+elementwise formula evaluated on its unrotated keys.
+:::
+::::
+:::
+
+Which pairs complete a full turn within the context is a question about wavelengths. The fifth exercise counts the pairs
+that do not, for a common head dimension and context length.
+
+::: {#exr-pos-rope-slow-pairs}
+#### Pairs slower than the context
+
+For $d_k = 128$, $b = 10\,000$ and a context of $n = 4096$ positions, how many pairs have a wavelength $2\pi/\theta_c$
+longer than $n$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2\pi b^{2c/d_k} > n$ if and only if $c > \frac{d_k}{2}\log_b\frac{n}{2\pi} = 64 \cdot \frac{\log_{10}651.9}{4} = 64
+\times 0.7036 = 45.03$. The pairs $c = 46, \dots, 63$ qualify: $18$ of the $64$ pairs never complete a turn within the
+context, and for them the angle determines the position without ambiguity.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reads the head dimension and RoPE base of a pinned model from its architecture summary and
+counts the pairs whose wavelength exceeds its context length.
+:::
+::::
+:::
+
+Two different positions should never receive the same rotation, or the head could not tell them apart. The sixth
+exercise proves that RoPE never repeats, because the fastest frequency is one radian per position.
+
+::: {#exr-pos-rope-injective}
+#### Positions never repeat
+
+Show that $\mathbf R_t \ne \mathbf R_s$ for integers $t \ne s$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If $\mathbf R_t = \mathbf R_s$, then $\mathbf R_{t-s} = \mathbf R_t\mathbf R_{-s} = \mathbf R_s\mathbf R_{-s} = \mathbf
+I$ by @exr-pos-rope-group, and its first block gives $\mathbf R((t - s)\theta_0) = \mathbf I$ with $\theta_0 = b^0 = 1$.
+A rotation is the identity only for an angle in $2\pi\mathbb Z$, so $t - s = 2\pi k$ for an integer $k$. Since $\pi$ is
+irrational, this forces $k = 0$ and $t = s$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: reads the cosine and sine tables of a RoPE model built from a configuration for all positions up
+to its context length and checks that no two rows coincide.
+:::
+::::
+:::
+
+The half-split layout of @exm-pos-rope-half-split was asserted to be a reordering. The seventh exercise proves it, and
+that the reordering can be absorbed into the learned projections.
+
+::: {#exr-pos-rope-layout}
+#### Changing the layout
+
+Let $\boldsymbol\Pi$ be a permutation matrix and $\mathbf R'_t = \boldsymbol\Pi\mathbf R_t\boldsymbol\Pi^\top$. Show that
+the scores $(\mathbf R'_t\mathbf W_Q'^\top\mathbf x_t)^\top(\mathbf R'_s\mathbf W_K'^\top\mathbf x_s)$ with $\mathbf W'_Q
+= \mathbf W_Q\boldsymbol\Pi^\top$, $\mathbf W'_K = \mathbf W_K\boldsymbol\Pi^\top$ equal the scores of the definition.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mathbf W_Q'^\top = \boldsymbol\Pi\mathbf W_Q^\top$, so $\mathbf R'_t\mathbf W_Q'^\top\mathbf x_t =
+\boldsymbol\Pi\mathbf R_t\boldsymbol\Pi^\top\boldsymbol\Pi\mathbf W_Q^\top\mathbf x_t = \boldsymbol\Pi\mathbf R_t\mathbf
+q_t$, and likewise for the key. The score is $(\boldsymbol\Pi\mathbf R_t\mathbf q_t)^\top\boldsymbol\Pi\mathbf R_s\mathbf
+k_s = (\mathbf R_t\mathbf q_t)^\top(\mathbf R_s\mathbf k_s)$, because $\boldsymbol\Pi^\top\boldsymbol\Pi = \mathbf I$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: builds two RoPE models from configurations that differ only in the layout, copies the
+weights with the columns reordered, and compares their attention weights.
+:::
+::::
+:::
+
+The analysis of RoPE is easiest with complex numbers, as in Su et al.'s two-dimensional derivation. The eighth exercise
+sets up the dictionary between pairs of coordinates and complex numbers that the next units use.
+
+::: {#exr-pos-rope-complex}
+#### Pairs as complex numbers
+
+Identify $(a_1, a_2) \in \mathbb R^2$ with $\hat a = a_1 + \mathrm ia_2 \in \mathbb C$. Show that $\mathbf R(\varphi)$
+becomes multiplication by $e^{\mathrm i\varphi}$, and that the real dot product is $a_1b_1 + a_2b_2 = \operatorname{Re}(\hat
+a\,\overline{\hat b})$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$e^{\mathrm i\varphi}\hat a = (\cos\varphi + \mathrm i\sin\varphi)(a_1 + \mathrm ia_2) = (a_1\cos\varphi - a_2\sin\varphi)
++ \mathrm i(a_1\sin\varphi + a_2\cos\varphi)$, whose real and imaginary parts are the two coordinates of $\mathbf
+R(\varphi)(a_1, a_2)^\top$. And $\hat a\,\overline{\hat b} = (a_1 + \mathrm ia_2)(b_1 - \mathrm ib_2) = (a_1b_1 + a_2b_2) +
+\mathrm i(a_2b_1 - a_1b_2)$, whose real part is the dot product.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads one rotated query pair of a RoPE model built from a configuration and compares it with
+the complex product $\hat q\,e^{\mathrm it\theta_c}$.
+:::
+::::
+:::
+
+RoPE has no parameters, but it has a cost per token. The ninth exercise counts it for a general configuration and compares
+it with the projections, as @exm-pos-rope-cost did for one model.
+
+::: {#exr-pos-rope-flops}
+#### The cost in general
+
+A layer has $h$ query heads and $h_{\text{kv}}$ key-value heads of dimension $d_k$, and width $d = hd_k$. Count the
+floating-point operations of RoPE per token with the elementwise formula, and show that their ratio to the multiply-adds
+of the query, key and value projections lies between $2/d$ and $3/d$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+RoPE rotates $hd_k$ query and $h_{\text{kv}}d_k$ key coordinates, at three operations each (two multiplications and an
+addition): $3(h + h_{\text{kv}})d_k$. The projections take $d \cdot hd_k + 2d \cdot h_{\text{kv}}d_k = d(h +
+2h_{\text{kv}})d_k$ multiply-adds. The ratio is $\frac{3}{d}\cdot\frac{h + h_{\text{kv}}}{h + 2h_{\text{kv}}}$. The
+second factor decreases in $h_{\text{kv}}$, from $1$ as $h_{\text{kv}}/h \to 0$ to $\frac23$ at $h_{\text{kv}} = h$, so the
+ratio lies between $2/d$ and $3/d$: between $0.35\%$ and $0.52\%$ for $d = 576$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reads the forward FLOPs per token of a pinned RoPE model from its architecture summary and
+reports the share attributed to the rotations.
+:::
+::::
+:::
+
+The base decides how far the slowest pair turns over the context. The last exercise finds the smallest base for which it
+turns by at most one radian, a condition that keeps the slowest pair unambiguous across the whole context.
+
+::: {#exr-pos-rope-base}
+#### Choosing the base
+
+Show that the slowest pair turns by $n\,b^{-(d_k - 2)/d_k}$ radians over $n$ positions. For $d_k = 64$ and $n = 8192$, find
+the smallest base for which this is at most one radian, and compare with $b = 10\,000$ and with the base of SmolLM2-135M.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The slowest frequency is $\theta_{d_k/2 - 1} = b^{-2(d_k/2 - 1)/d_k} = b^{-(d_k - 2)/d_k}$, and over $n$ positions the
+angle grows by $n$ times it. The condition $8192\,b^{-62/64} \le 1$ means $b \ge 8192^{64/62} \approx 10\,955$. With $b =
+10\,000$ the angle is $1.09$ radians, just over the limit; with SmolLM2-135M's $b = 100\,000$ it is $0.117$ radian, far
+below.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reads the RoPE base, head dimension and context length of SmolLM2-135M from its architecture
+summary and computes the angle of the slowest pair over the context.
+:::
+::::
+:::
+::::
+
+The definition rotates the query by its own position and the key by its own position, so each depends on an absolute
+position. The theorem below shows that the score nevertheless depends only on their offset, which is the property Su et
+al. set out to obtain [@suRoFormerEnhancedTransformer2021, Sec. 3.2.2, Eq. 16].
+
+:::: {.statement-box}
+::: {#thm-pos-rope-relative}
+#### RoPE scores are relative
+
+For all integers $t, s$ and all $\mathbf q, \mathbf k \in \mathbb R^{d_k}$,
+$$(\mathbf R_t\mathbf q)^\top(\mathbf R_s\mathbf k) = \mathbf q^\top\mathbf R_{s - t}\,\mathbf k.$$ {#eq-pos-rope-relative}
+Consequently the score of a RoPE head (@def-pos-rope) for query position $t$ and key position $s$ is $\mathbf
+x_t^\top\mathbf W_Q\mathbf R_{s-t}\mathbf W_K^\top\mathbf x_s/\sqrt{d_k}$, a function of the two contents and of $s - t$
+only; shifting every position by the same integer $\tau$ leaves all scores and all attention weights unchanged.
+:::
+
+::::
+
+The proof uses only the algebra of @exr-pos-rope-group: $\mathbf R(\alpha)\mathbf R(\beta) = \mathbf R(\alpha + \beta)$
+and $\mathbf R(\varphi)^\top = \mathbf R(-\varphi)$ for the $2 \times 2$ blocks. Transposes and products of block-diagonal
+matrices with the same block sizes are taken block by block, so $\mathbf R_t^\top\mathbf R_s$ is block-diagonal with
+blocks
+$$\mathbf R(t\theta_c)^\top\mathbf R(s\theta_c) = \mathbf R(-t\theta_c)\mathbf R(s\theta_c) = \mathbf R((s -
+t)\theta_c), \qquad c = 0, \dots, d_k/2 - 1,$$
+which are the blocks of $\mathbf R_{s-t}$. Hence $(\mathbf R_t\mathbf q)^\top(\mathbf R_s\mathbf k) = \mathbf
+q^\top\mathbf R_t^\top\mathbf R_s\mathbf k = \mathbf q^\top\mathbf R_{s-t}\mathbf k$, which is @eq-pos-rope-relative.
+With $\mathbf q = \mathbf q_t = \mathbf W_Q^\top\mathbf x_t$ and $\mathbf k = \mathbf k_s = \mathbf W_K^\top\mathbf x_s$
+this gives the stated form of the score, whose only dependence on the positions is through $\mathbf R_{s-t}$. Replacing
+$t$ and $s$ by $t + \tau$ and $s + \tau$ does not change $s - t$, so it leaves every score unchanged; the attention
+weights are the softmax of a row of scores over the same set of keys, so they are unchanged too. $\square$
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example checks @eq-pos-rope-relative on numbers, for the two-pair head of @exm-pos-rope-four-dimensions. Two
+pairs of positions with the same offset give the same score to all digits.
+
+::: {#exm-pos-rope-relative-numbers}
+#### Same offset, same score
+
+Let $d_k = 4$, $b = 10\,000$, $\mathbf q = (1, 0, 1, 0)$ and $\mathbf k = (0, 1, 1, 0)$. For $(t, s) = (5, 3)$ the
+unscaled score $(\mathbf R_5\mathbf q)^\top(\mathbf R_3\mathbf k)$ is $1.9091$, and for $(t, s) = (105, 103)$ it is again
+$1.9091$. By @eq-pos-rope-relative both equal $\mathbf q^\top\mathbf R_{-2}\mathbf k = \sin 2 + \cos 0.02 = 0.9093 +
+0.9998$.
+:::
+
+The theorem speaks of $s - t$, not of the distance $|s - t|$. The second example reverses the two positions of the first
+and gets a different score, so a RoPE head can tell a key before the query from a key after it.
+
+::: {#exm-pos-rope-relative-direction}
+#### Direction matters
+
+With the same $\mathbf q$ and $\mathbf k$, the score at $(t, s) = (3, 5)$ is $\mathbf q^\top\mathbf R_2\mathbf k = -\sin 2
++ \cos 0.02 = 0.0905$, against $1.9091$ at $(5, 3)$. The first pair contributes $\mp\sin 2$ according to the sign of the
+offset; the second, slow pair contributes almost the same at both.
+:::
+
+The group law $\mathbf R_t\mathbf R_s = \mathbf R_{t+s}$ is what makes the proof work. The third example sees it on one
+pair, as the addition of angles.
+
+::: {#exm-pos-rope-relative-group}
+#### Angles add
+
+For one pair with $\theta_0 = 1$, $\mathbf R_3\mathbf R_4$ rotates by $3$ and then by $4$ radians, $\mathbf R_7$ by $7$
+radians; both send $(1, 0)$ to $(\cos 7, \sin 7) = (0.754, 0.657)$. In @fig-pos-rope-rotation the angle between the
+arrows at $t$ and $s$ is $(s - t)\theta_c$ plus the angle between $\mathbf q$ and $\mathbf k$, whatever $t$ is.
+:::
+
+Shift invariance is the practical form of the theorem. The fourth example places one document at two different offsets of
+a long sequence and compares its attention.
+
+::: {#exm-pos-rope-relative-shift}
+#### A document at two offsets
+
+A document of $500$ tokens is processed once at positions $1, \dots, 500$ and once at positions $1001, \dots, 1500$ of a
+packed sequence, with attention restricted to the document's own tokens. By the theorem every score, every weight and
+every output of every RoPE layer is the same in both cases (the values carry no position, @exm-pos-rope-values). A model
+with a learned table (@def-pos-learned-absolute) sees two different inputs.
+:::
+
+The fifth example applies the theorem to two copies of the same content. The score then depends on the offset through a
+sum of cosines, which already suggests the decay studied in the next unit.
+
+::: {#exm-pos-rope-relative-same-token}
+#### The same vector at two positions
+
+If $\mathbf q = \mathbf k$, the theorem and @exr-pos-rope-complex give $\mathbf q^\top\mathbf R_\Delta\mathbf q =
+\sum_c\|\mathbf q_{(c)}\|^2\cos\Delta\theta_c$, symmetric in $\Delta$. For the all-ones vector with $d_k = 128$ and $b =
+10\,000$ this is $2\sum_c\cos\Delta\theta_c$: $128$ at $\Delta = 0$, $124.2$ at $1$, $85.6$ at $10$, $61.1$ at $100$ and
+$20.4$ at $1000$.
+:::
+
+Inference with a key-value cache stores the keys of past tokens. The sixth example shows that RoPE is compatible with it:
+a key is rotated once, at its own position, and never touched again.
+
+::: {#exm-pos-rope-relative-cache}
+#### Rotated keys can be cached
+
+When token $t$ is generated, the cache holds $\mathbf R_s\mathbf k_s$ for $s < t$, each rotated when token $s$ was
+processed. The new query is rotated by $\mathbf R_t$, and the scores $(\mathbf R_t\mathbf q_t)^\top(\mathbf R_s\mathbf
+k_s)$ are those of the definition; no cached key depends on $t$. By the theorem they also equal $\mathbf q_t^\top\mathbf
+R_{s-t}\mathbf k_s$, so the cached values are as good as a recomputation with relative rotations.
+:::
+
+Decoder-only models combine RoPE with the causal mask. The seventh example states what the theorem gives then, row by row
+of the attention matrix.
+
+::: {#exm-pos-rope-relative-causal}
+#### With a causal mask
+
+With a causal mask, row $t$ of the weights is the softmax of $\mathbf q_t^\top\mathbf R_{s-t}\mathbf k_s/\sqrt{d_k}$ over
+$s = 1, \dots, t$. The offsets $s - t$ run over $1 - t, \dots, 0$, so a RoPE head at position $t$ sees its keys at
+non-positive offsets; the set of offsets, unlike the scores, grows with $t$, which is how the absolute position still
+enters through the mask (compare @exr-pos-equivariance-causal-counts).
+:::
+
+The theorem fails for any added encoding, as @exr-pos-learned-no-relative showed in general. The eighth example puts the
+four-term decomposition of @exm-pos-learned-four-terms next to @eq-pos-rope-relative.
+
+::: {#exm-pos-rope-relative-versus-additive}
+#### Multiplying versus adding
+
+With added positions, the score has the terms $\mathbf e_t^\top\mathbf B\mathbf p_s$ and $\mathbf p_t^\top\mathbf B\mathbf
+e_s$, which depend on one position each. With RoPE there is one term, $\mathbf q_t^\top\mathbf R_{s-t}\mathbf k_s$, in
+which content and offset are combined by a product. Su et al. describe their method as "multiplicative", in contrast with
+"the additive nature of position embedding" [@suRoFormerEnhancedTransformer2021, Sec. 3.2.2].
+:::
+
+Su et al. also apply RoPE to linear attention, where scores are not exponentiated. The ninth example states their formula
+and checks that the theorem still applies to its numerator.
+
+::: {#exm-pos-rope-relative-linear}
+#### Linear attention
+
+Linear attention replaces $\exp(\mathbf q^\top\mathbf k/\sqrt{d_k})$ by $\phi(\mathbf q)^\top\varphi(\mathbf k)$ for
+non-negative feature maps; Su et al. rotate the features in the numerator only, $\sum_s(\mathbf R_t\phi(\mathbf
+q_t))^\top(\mathbf R_s\varphi(\mathbf k_s))\mathbf v_s$, and keep the denominator unrotated
+[@suRoFormerEnhancedTransformer2021, Sec. 3.3, Eq. 19]. By @eq-pos-rope-relative each numerator term is $\phi(\mathbf
+q_t)^\top\mathbf R_{s-t}\varphi(\mathbf k_s)\mathbf v_s$, again a function of the offset.
+:::
+
+The last example applies the theorem to the configuration of SmolLM2-135M at the end of its context. It shows that a
+pair of positions far into the context and a pair near the start are indistinguishable to the scores.
+
+::: {#exm-pos-rope-relative-smollm2}
+#### Far into the context
+
+In SmolLM2-135M ($d_k = 64$, base $100\,000$, $8192$ positions), a query at position $8000$ and a key at $7990$ have offset
+$-10$, as do a query at $10$ and a key at $0$. If the two pairs carry the same content, every head gives them the same
+score, $\mathbf q^\top\mathbf R_{-10}\mathbf k/8$. The model's knowledge of where in the context it is comes only from the
+causal mask, as in @exm-pos-rope-relative-causal.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise evaluates @eq-pos-rope-relative on new numbers and in both directions. It is a direct check of the
+theorem and of @exm-pos-rope-relative-direction.
+
+::: {#exr-pos-rope-relative-compute}
+#### A score by hand
+
+For $d_k = 4$, $b = 10\,000$, $\mathbf q = (0, 1, 0, 2)$ and $\mathbf k = (1, 0, 1, 1)$, compute the unscaled score for
+$(t, s) = (4, 1)$ and for $(t, s) = (1, 4)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For $(4, 1)$ the score is $\mathbf q^\top\mathbf R_{-3}\mathbf k$. First pair: $\mathbf R(-3)(1, 0) = (\cos 3, -\sin 3)$,
+dotted with $(0, 1)$ gives $-\sin 3 = -0.1411$. Second pair: $\mathbf R(-0.03)(1, 1) = (\cos 0.03 + \sin 0.03, \cos 0.03 -
+\sin 0.03) = (1.0295, 0.9696)$, dotted with $(0, 2)$ gives $1.9391$. The score is $1.7980$. For $(1, 4)$ the offset is
+$+3$: the pairs give $\sin 3 = 0.1411$ and $2(\cos 0.03 + \sin 0.03) = 2.0591$, a score of $2.2002$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: builds a one-head RoPE model with $d_k = 4$ from a configuration, sets its projections to
+produce $\mathbf q$ and $\mathbf k$, and reads the two scores.
+:::
+::::
+:::
+
+The second exercise proves shift invariance of the whole attention matrix. It makes the last sentence of the theorem
+explicit for an unmasked head.
+
+::: {#exr-pos-rope-relative-weights}
+#### Weights under a shift
+
+Let a RoPE head without mask see tokens $\mathbf x_1, \dots, \mathbf x_n$ at positions $t_0 + 1, \dots, t_0 + n$. Show that
+its attention weights and outputs do not depend on $t_0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The score of tokens $i$ and $j$ is $\mathbf q_i^\top\mathbf R_{(t_0 + j) - (t_0 + i)}\mathbf k_j/\sqrt{d_k} = \mathbf
+q_i^\top\mathbf R_{j - i}\mathbf k_j/\sqrt{d_k}$ by @eq-pos-rope-relative, independent of $t_0$. Row $i$ of the weights is
+the softmax of these $n$ numbers, and the output $\sum_j\alpha_{ij}\mathbf v_j$ uses values that carry no position, so
+both are independent of $t_0$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the attention weights of a RoPE model built from a configuration for one sentence with
+position offsets 0 and 1000 and checks that they agree.
+:::
+::::
+:::
+
+The score depends on the signed offset, but for two equal vectors the sign drops out. The third exercise proves both
+facts, which together say exactly when direction matters.
+
+::: {#exr-pos-rope-relative-symmetry}
+#### When the sign of the offset matters
+
+Show that $\mathbf q^\top\mathbf R_{-\Delta}\mathbf k = \mathbf k^\top\mathbf R_\Delta\mathbf q$, deduce that the score is
+even in $\Delta$ when $\mathbf q = \mathbf k$, and give $\mathbf q, \mathbf k$ with $d_k = 2$ for which it is not.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+A number equals its transpose, so $\mathbf q^\top\mathbf R_{-\Delta}\mathbf k = \mathbf k^\top\mathbf
+R_{-\Delta}^\top\mathbf q = \mathbf k^\top\mathbf R_\Delta\mathbf q$, using $\mathbf R_{-\Delta}^\top = \mathbf R_\Delta$
+(@exr-pos-rope-group). With $\mathbf q = \mathbf k$ this reads $\mathbf q^\top\mathbf R_{-\Delta}\mathbf q = \mathbf
+q^\top\mathbf R_\Delta\mathbf q$. For $\mathbf q = (1, 0)$, $\mathbf k = (0, 1)$ and $\theta_0 = 1$, $\mathbf
+q^\top\mathbf R(\Delta)\mathbf k = -\sin\Delta$, which is odd, not even.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the scores of a RoPE head built from a configuration for one token pair at offsets
+$\pm 1, \dots, \pm 20$ and compares the two signs.
+:::
+::::
+:::
+
+Su et al. leave the values unrotated. The fourth exercise asks what would happen if they were rotated too, and shows
+that the output is then relative after one more rotation.
+
+::: {#exr-pos-rope-relative-values}
+#### Rotating the values
+
+Suppose a head also rotated the values, $\mathbf o_t = \sum_s\alpha_{ts}\mathbf R_s\mathbf v_s$ (with $d_k$ equal to the
+value dimension). Show that $\mathbf o_t$ changes under a common shift of positions, but $\mathbf R_t^\top\mathbf o_t$ does
+not.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The weights $\alpha_{ts}$ are shift-invariant by the theorem. Shifting by $\tau$ turns $\mathbf o_t$ into
+$\sum_s\alpha_{ts}\mathbf R_{s+\tau}\mathbf v_s = \mathbf R_\tau\mathbf o_t$, which differs from $\mathbf o_t$ in general
+(for instance when $\mathbf o_t \neq \mathbf 0$ and $\tau = 1$, since the first block rotates by one radian). On the other
+hand $\mathbf R_t^\top\mathbf o_t = \sum_s\alpha_{ts}\mathbf R_{s-t}\mathbf v_s$ by @exr-pos-rope-group, which depends on
+offsets only. A layer that rotated the values would have to undo the query's rotation to stay relative.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the head outputs of a RoPE model built from a configuration under a position shift,
+confirming that they do not change when the values are not rotated.
+:::
+::::
+:::
+
+The half-split layout of @exr-pos-rope-layout is a different rotation matrix. The fifth exercise checks that the theorem
+holds for it directly, without reordering the projections.
+
+::: {#exr-pos-rope-relative-half-split}
+#### The theorem for any layout
+
+Let $\mathbf R'_t = \boldsymbol\Pi\mathbf R_t\boldsymbol\Pi^\top$ for a permutation matrix $\boldsymbol\Pi$. Show that
+$(\mathbf R'_t\mathbf q)^\top(\mathbf R'_s\mathbf k) = \mathbf q^\top\mathbf R'_{s-t}\mathbf k$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mathbf R_t'^\top\mathbf R'_s = \boldsymbol\Pi\mathbf R_t^\top\boldsymbol\Pi^\top\boldsymbol\Pi\mathbf
+R_s\boldsymbol\Pi^\top = \boldsymbol\Pi\mathbf R_t^\top\mathbf R_s\boldsymbol\Pi^\top = \boldsymbol\Pi\mathbf
+R_{s-t}\boldsymbol\Pi^\top = \mathbf R'_{s-t}$, using $\boldsymbol\Pi^\top\boldsymbol\Pi = \mathbf I$ and the proof of the
+theorem. Then $(\mathbf R'_t\mathbf q)^\top(\mathbf R'_s\mathbf k) = \mathbf q^\top\mathbf R_t'^\top\mathbf R'_s\mathbf k
+= \mathbf q^\top\mathbf R'_{s-t}\mathbf k$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: builds a RoPE model with the half-split layout from a configuration and checks the
+shift invariance of its scores.
+:::
+::::
+:::
+
+The sixth exercise computes a counterexample for added positions. It shows concretely, for sinusoid-like vectors of width
+two, the dependence on $t + s$ that @exr-pos-learned-no-relative proved in general.
+
+::: {#exr-pos-rope-relative-additive-counterexample}
+#### Added rotations are not relative
+
+Let $d = 2$, $\mathbf B = \mathbf I$, $\mathbf q = \mathbf k = (1, 0)$ and $\mathbf p_t = (\cos t, \sin t)$. Compute
+$f(t, s) = (\mathbf q + \mathbf p_t)^\top(\mathbf k + \mathbf p_s)$ and show that $f(0, 0) \ne f(1, 1)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$f(t, s) = (1 + \cos t)(1 + \cos s) + \sin t\sin s = 1 + \cos t + \cos s + \cos(t - s)$, and $\cos t + \cos s = 2\cos\frac{t
++ s}{2}\cos\frac{t - s}{2}$ depends on $t + s$. At offset $0$: $f(0, 0) = 4$ and $f(1, 1) = 2 + 2\cos 1 = 3.08$. The
+rotating part $\cos(t - s)$ is relative; the cross terms between content and position are not.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the first-layer scores of a model with sinusoidal positions built from a configuration
+for a repeated token and shows that they vary along the diagonal.
+:::
+::::
+:::
+
+The theorem is about one layer, but a model has many. The seventh exercise extends shift invariance to a whole stack in
+which RoPE is the only source of position.
+
+::: {#exr-pos-rope-relative-stack}
+#### A stack of RoPE layers
+
+Consider a stack of $D$ unmasked transformer layers whose attention heads all use RoPE and which has no other positional
+information. Show by induction on the layers that shifting all positions by $\tau$ leaves every hidden state $\mathbf
+h_t^{(l)}$ unchanged.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For $l = 0$, $\mathbf h_t^{(0)} = \mathbf e_{x_t}$ involves no position. Suppose the states after layer $l$ do not depend
+on $\tau$. In layer $l + 1$ each head computes queries, keys and values from these states, then scores that depend on the
+positions only through offsets (@eq-pos-rope-relative), hence not on $\tau$; the weights and outputs follow
+(@exr-pos-rope-relative-weights). The output projection, the residual connections, the normalisations and the
+feed-forward network act on each position without using its index. So the states after layer $l + 1$ do not depend on
+$\tau$, which completes the induction.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads all hidden states of a small RoPE model built from a configuration for one sentence at
+two position offsets and reports the largest difference.
+:::
+::::
+:::
+
+Linear attention with RoPE keeps its linear cost only if the numerator can be computed with running sums. The eighth
+exercise shows that it can, using the factorisation $\mathbf R_t^\top\mathbf R_s = \mathbf R_{s-t}$ in reverse.
+
+::: {#exr-pos-rope-relative-linear}
+#### Linear attention in linear time
+
+For the numerator $\mathbf u_t = \sum_{s \le t}(\mathbf R_t\phi(\mathbf q_t))^\top(\mathbf R_s\varphi(\mathbf
+k_s))\,\mathbf v_s^\top$ of @exm-pos-rope-relative-linear (written as a row vector, causal), show that $\mathbf u_t =
+(\mathbf R_t\phi(\mathbf q_t))^\top\mathbf G_t$ with $\mathbf G_t = \sum_{s \le t}\mathbf R_s\varphi(\mathbf
+k_s)\mathbf v_s^\top$, and that all $\mathbf u_t$ cost $O(nd_kd_v)$ operations.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The factor $(\mathbf R_t\phi(\mathbf q_t))^\top$ does not depend on $s$, so it comes out of the sum, leaving $\mathbf G_t
+\in \mathbb R^{d_k \times d_v}$. The matrices satisfy $\mathbf G_t = \mathbf G_{t-1} + \mathbf R_t\varphi(\mathbf
+k_t)\mathbf v_t^\top$: each update rotates one vector ($O(d_k)$) and adds an outer product ($O(d_kd_v)$), and each
+$\mathbf u_t$ is a vector-matrix product ($O(d_kd_v)$). Over $n$ positions this is $O(nd_kd_v)$, linear in $n$. The
+rotations are absolute, but by @eq-pos-rope-relative the result is the same as with relative ones.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: would need a linear-attention variant in models built from configurations, which the open issues
+do not yet propose; the check compares the running-sum numerator with the direct sum.
+:::
+::::
+:::
+
+The theorem says the score is a function of the offset. The ninth exercise asks whether that function can separate
+offsets: for a single pair, the score at offset $\Delta$ determines $\Delta$ up to the period of the rotation.
+
+::: {#exr-pos-rope-relative-recover-offset}
+#### Reading the offset from one pair
+
+Let $d_k = 2$, $\theta_0 = 1$ and $\mathbf q = \mathbf k = (1, 0)$, so the score at offset $\Delta$ is $\cos\Delta$. Show
+that $\cos\Delta = \cos\Delta'$ for integers $\Delta, \Delta'$ only if $\Delta' = \pm\Delta$, and that with $\mathbf k =
+(0, 1)$ added as a second key direction the pair $(\cos\Delta, \sin\Delta)$ determines $\Delta$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\cos\Delta = \cos\Delta'$ means $\Delta' = \pm\Delta + 2\pi k$ for an integer $k$. Since $\Delta' \mp \Delta$ is an
+integer and $\pi$ is irrational, $k = 0$. With the second key, $\mathbf q^\top\mathbf R(\Delta)(0, 1) = -\sin\Delta$ gives
+the sine too, and $(\cos\Delta, \sin\Delta) = (\cos\Delta', \sin\Delta')$ means $\Delta' - \Delta \in 2\pi\mathbb Z$,
+hence $\Delta' = \Delta$ by the same argument. In practice scores are known only to finite precision, and the offsets
+$\Delta$ and $\Delta + 44$ give angles that differ by $44 - 14\pi \approx 0.018$ radian modulo $2\pi$, so their cosines and
+sines differ by less than $0.02$; a fast pair alone does not separate distant offsets reliably, and the slow pairs do.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the scores of one RoPE pair of a model built from a configuration over offsets
+$0, \dots, 100$ and lists the offset pairs whose scores nearly coincide.
+:::
+::::
+:::
+
+The last exercise reverses the theorem in two dimensions. It is Su et al.'s derivation of RoPE from the requirement of
+relative scores [@suRoFormerEnhancedTransformer2021, Sec. 3.4.1], made rigorous under one simplifying assumption: the
+position acts on a query or a key by multiplying it by a complex number.
+
+::: {#exr-pos-rope-relative-uniqueness}
+#### RoPE is forced in two dimensions
+
+Let $\omega: \mathbb Z \to \mathbb C \setminus \{0\}$ and encode a query $\hat q \in \mathbb C$ at position $t$ as $\hat
+q\,\omega(t)$ and a key $\hat k$ at $s$ as $\hat k\,\omega(s)$. Suppose $\operatorname{Re}[\hat q\omega(t)\overline{\hat
+k\omega(s)}]$ depends on $(t, s)$ only through $s - t$, for all $\hat q, \hat k$. Show that $|\omega|$ is constant and
+$\omega(t) = \omega(0)e^{\mathrm it\theta}$ for a real $\theta$: up to a constant factor, the encoding is a RoPE rotation.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Write $z = \hat q\overline{\hat k}$, which ranges over all of $\mathbb C$, and $w(t, s) = \omega(t)\overline{\omega(s)}$.
+The hypothesis says $\operatorname{Re}[z\,w(t, s)]$ depends on $(t, s)$ only through $s - t$ for every $z$. Taking $z = 1$
+and $z = -\mathrm i$ gives the real and imaginary parts of $w(t, s)$, so $w(t, s) = G(s - t)$ for a function $G$. With $s
+= t$: $|\omega(t)|^2 = G(0) = |\omega(0)|^2$, so $|\omega| = \rho > 0$ is constant; write $\omega(t) = \rho e^{\mathrm
+i\phi(t)}$. With $s = t + 1$: $\rho^2e^{\mathrm i(\phi(t) - \phi(t + 1))} = G(1)$ for all $t$, so $e^{\mathrm i(\phi(t +
+1) - \phi(t))} = e^{\mathrm i\theta}$ with $\theta$ independent of $t$. By induction in both directions, $e^{\mathrm
+i\phi(t)} = e^{\mathrm i\phi(0)}e^{\mathrm it\theta}$ for every integer $t$, that is $\omega(t) = \omega(0)e^{\mathrm
+it\theta}$. Multiplying by $\omega(0)$ is a fixed rotation and scaling that the learned projections can absorb, and
+$e^{\mathrm it\theta}$ is the rotation $\mathbf R(t\theta)$ by @exr-pos-rope-complex. Su et al. reach the same form
+through polar coordinates, setting the constant phase to zero [@suRoFormerEnhancedTransformer2021, Eqs. 24-33].
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the rotated queries of one pair of a RoPE model built from a configuration and checks
+that consecutive positions differ by the same phase $e^{\mathrm i\theta_c}$.
+:::
+::::
+:::
+::::
+
+## Long-term decay of RoPE
+
+Su et al. claim a second property for their choice of frequencies: "the inner-product will decay when the relative
+position increase", which "coincides with the intuition that a pair of tokens with a long relative distance should have
+less connection" [@suRoFormerEnhancedTransformer2021, Sec. 3.3]. What they prove is a bound, obtained by an Abel
+summation over the pairs of coordinates; that the bound decreases is then shown by a plot, not proved
+[@suRoFormerEnhancedTransformer2021, Sec. 3.4.3, Eqs. 35-37 and Figure 2]. The theorem below states the bound with all
+its hypotheses, and the discussion after the proof says precisely what it does and does not imply. The exercises then
+prove a weaker but rigorous form of decay, on average over offsets.
+
+:::: {.statement-box}
+::: {#thm-pos-rope-decay}
+#### The long-term decay bound of RoPE
+
+Let $d_k$ be even, $\theta_c = b^{-2c/d_k}$ the rotary frequencies of @def-pos-rope, and $\mathbf q, \mathbf k \in \mathbb
+R^{d_k}$. For $c = 0, \dots, d_k/2 - 1$ let $\hat q_c = q_{2c+1} + \mathrm iq_{2c+2}$, $\hat k_c = k_{2c+1} + \mathrm
+ik_{2c+2}$ and $h_c = \hat q_c\overline{\hat k_c}$, and set $h_{d_k/2} = 0$. For an integer $\Delta$ let $S_0(\Delta) = 0$
+and $S_c(\Delta) = \sum_{c'=0}^{c-1}e^{\mathrm i\Delta\theta_{c'}}$ for $c \ge 1$. Then for all integers $t, s$ with
+$\Delta = t - s$:
+
+1. $(\mathbf R_t\mathbf q)^\top(\mathbf R_s\mathbf k) = \operatorname{Re}\sum_{c=0}^{d_k/2 - 1}h_ce^{\mathrm
+   i\Delta\theta_c}$;
+2. $\sum_{c=0}^{d_k/2 - 1}h_ce^{\mathrm i\Delta\theta_c} = -\sum_{c=1}^{d_k/2}S_c(\Delta)(h_c - h_{c-1})$;
+3. $\big|(\mathbf R_t\mathbf q)^\top(\mathbf R_s\mathbf k)\big| \le \Big(\max_{0 \le c < d_k/2}|h_{c+1} - h_c|\Big)\,
+   \frac{d_k}{2}\,A(\Delta)$, where $A(\Delta) = \frac{2}{d_k}\sum_{c=1}^{d_k/2}|S_c(\Delta)|$.
+
+The factor $A(\Delta)$, which Su et al. call the relative upper bound, depends only on $\Delta$, $d_k$ and $b$.
+:::
+
+::::
+
+For item 1, pair $c$ of $\mathbf R_t\mathbf q$ is, in the complex notation of @exr-pos-rope-complex, $\hat
+q_ce^{\mathrm it\theta_c}$, and pair $c$ of $\mathbf R_s\mathbf k$ is $\hat k_ce^{\mathrm is\theta_c}$. The dot product of
+two pairs is the real part of the first times the conjugate of the second, so the score is
+$$\sum_c\operatorname{Re}\big[\hat q_ce^{\mathrm it\theta_c}\,\overline{\hat k_c}e^{-\mathrm is\theta_c}\big] =
+\operatorname{Re}\sum_c h_ce^{\mathrm i(t-s)\theta_c},$$
+Su et al.'s Equation 35. For item 2, $e^{\mathrm i\Delta\theta_c} = S_{c+1}(\Delta) - S_c(\Delta)$, so with $m = d_k/2$
+and dropping the argument $\Delta$,
+$$\sum_{c=0}^{m-1}h_c(S_{c+1} - S_c) = \sum_{c=1}^{m}h_{c-1}S_c - \sum_{c=0}^{m-1}h_cS_c = \sum_{c=1}^{m}h_{c-1}S_c -
+\sum_{c=1}^{m}h_cS_c = -\sum_{c=1}^{m}S_c(h_c - h_{c-1}),$$
+where the first step shifts the index of the first sum, and the second uses $S_0 = 0$ to drop the term $c = 0$ and $h_m =
+0$ to add the term $c = m$. This is the Abel transformation of Su et al.'s Equation 36. For item 3, the absolute value of a
+real part is at most the modulus, so by item 1, item 2 and the triangle inequality
+$$|(\mathbf R_t\mathbf q)^\top(\mathbf R_s\mathbf k)| \le \sum_{c=1}^{m}|S_c||h_c - h_{c-1}| \le \Big(\max_{1 \le c \le
+m}|h_c - h_{c-1}|\Big)\sum_{c=1}^{m}|S_c|,$$
+and the maximum is the one in the statement after the shift $c \mapsto c + 1$; finally $\sum_{c=1}^m|S_c| = mA(\Delta)$.
+$\square$
+
+What the theorem proves is item 3, a bound by a product of two factors. The first depends on $\mathbf q$ and $\mathbf k$
+and is small when $h_c$ varies slowly with $c$; because $h_{d_k/2} = 0$ it always includes $|h_{d_k/2-1}|$. The second,
+$A(\Delta)$, does not depend on the vectors. Su et al. then write that $A(\Delta)$ "decay[s] with the relative distance
+[...] increases" and show it in their Figure 2; this is a numerical observation, which the theorem does not prove. The
+decrease is not monotone, as the examples show: $A$ oscillates, and its values at some large offsets exceed its values at
+smaller ones. Nor does the theorem say that scores decrease for given $\mathbf q$ and $\mathbf k$: for every offset there
+are vectors with a large score, as the fourth exercise below shows. The statement that can be proved without numerics is an
+average one: over long ranges of offsets, $A(\Delta)$ is at most $\frac{2}{d_k}\sum_c\sqrt c$ on average, against
+$A(0) = (d_k/2 + 1)/2$, which the last exercises below prove.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The simplest head has one pair, and the first example shows that the theorem then says nothing beyond Cauchy-Schwarz.
+Decay, if any, has to come from many pairs with different frequencies.
+
+::: {#exm-pos-rope-decay-one-pair}
+#### One pair: no decay
+
+For $d_k = 2$ there is one term: $h_1 = 0$, so the maximum is $|h_1 - h_0| = |h_0| = \|\mathbf q\|\|\mathbf k\|$, and
+$S_1(\Delta) = e^{\mathrm i\Delta}$ has modulus $1$. The bound is $\|\mathbf q\|\|\mathbf k\|$, the Cauchy-Schwarz bound,
+and the score itself is $\|\mathbf q\|\|\mathbf k\|\cos(\Delta + \varphi)$ for a fixed phase $\varphi$: it oscillates
+forever without decaying.
+:::
+
+At offset zero all the exponentials equal one. The second example evaluates the bound there, which is its largest value.
+
+::: {#exm-pos-rope-decay-zero}
+#### Offset zero
+
+At $\Delta = 0$, $S_c(0) = c$, so $\sum_{c=1}^{d_k/2}|S_c(0)| = \frac{d_k}{2}\big(\frac{d_k}{2} + 1\big)/2$: $2080$ for $d_k
+= 128$, and $A(0) = 32.5$. Since $|S_c(\Delta)| \le c$ for every $\Delta$ (a sum of $c$ unit complex numbers), $A(\Delta)
+\le A(0)$ always.
+:::
+
+The third example plots $A(\Delta)$ for the head dimension of Press et al.'s model and Su et al.'s base. It reproduces the
+shape of Su et al.'s Figure 2 over a longer range, together with the average bound proved in the exercises.
+
+::: {#exm-pos-rope-decay-figure}
+#### The relative upper bound
+
+![The relative upper bound $A(\Delta)$ of RoPE for $d_k = 128$ and base $10\,000$ over offsets $0$ to $1000$, with the
+long-run average bound $\frac{2}{d_k}\sum_c\sqrt c = 5.39$. It falls steeply over the first hundred offsets and then
+oscillates.](figures/pos-rope-decay.svg){#fig-pos-rope-decay width=75%}
+
+In @fig-pos-rope-decay, $A$ is $32.5$ at $\Delta = 0$, $18.0$ at $10$, $10.2$ at $100$ and $4.5$ at $1000$. Between $0$ and
+$300$ it increases from one offset to the next $138$ times, so it is far from monotone, and it is $7.6$ at $\Delta =
+5000$, more than at $1000$.
+:::
+
+When all pairs of $\mathbf q$ and $\mathbf k$ are the same, $h_c$ is constant and only the last difference survives. The
+fourth example computes the score and the bound exactly in that case.
+
+::: {#exm-pos-rope-decay-constant}
+#### Constant pairs
+
+For $\mathbf q = \mathbf k = (1, \dots, 1)$, $h_c = (1 + \mathrm i)(1 - \mathrm i) = 2$ for all $c < d_k/2$. All
+differences vanish except $|h_{d_k/2} - h_{d_k/2-1}| = 2$, and item 2 reduces to $\sum_c 2e^{\mathrm i\Delta\theta_c} =
+2S_{d_k/2}(\Delta)$. The score is $2\operatorname{Re}S_{d_k/2}(\Delta) = 2\sum_c\cos\Delta\theta_c$, the values of
+@exm-pos-rope-relative-same-token ($128$, $124.2$, $85.6$, $61.1$, $20.4$ at $\Delta = 0, 1, 10, 100, 1000$), and the
+tighter form $\sum_c|S_c||h_c - h_{c-1}| = 2|S_{d_k/2}(\Delta)|$ of the bound is exact up to the real part.
+:::
+
+The fifth example looks at the other factor of the bound. It is small when $h_c$ changes slowly from one pair to the next,
+and that is the situation in which the theorem is informative.
+
+::: {#exm-pos-rope-decay-smooth}
+#### Slowly varying pairs
+
+If $h_c = 1 - c/m$ for $m = d_k/2$, the differences are all $1/m$ in modulus, including $|h_m - h_{m-1}| = 1/m$. For $d_k =
+128$ the bound is $\frac1{64} \cdot 64A(\Delta) = A(\Delta)$, between $32.5$ and $3.9$ over the offsets of
+@fig-pos-rope-decay, while the score at $\Delta = 0$ is $\sum_c(1 - c/64) = 32.5$: the bound is attained at offset zero
+and decays with $A$.
+:::
+
+The opposite case concentrates the vectors on one pair. The sixth example shows that the score then follows that pair's
+rotation and does not decay at all over a realistic context.
+
+::: {#exm-pos-rope-decay-slow-pair}
+#### All weight on the slowest pair
+
+Let $\mathbf q = \mathbf k$ be the unit vector of coordinate $d_k - 1$, the first coordinate of the slowest pair $c = 63$
+for $d_k = 128$. Then $h_{63} = 1$ and the other $h_c$ are $0$, and the score is $\cos(\Delta\theta_{63})$ with
+$\theta_{63} = 1.15 \times 10^{-4}$: $0.99$ at $\Delta = 1000$ and still $0.60$ at $\Delta = 8000$. The bound, $\max|h_{c+1}
+- h_c| = 1$ times $64A(\Delta)$, is above $250$ at every offset of @fig-pos-rope-decay and gives no information.
+:::
+
+The seventh example finds the worst case for a given offset. It shows that no decay can hold uniformly over all vectors of
+given length.
+
+::: {#exm-pos-rope-decay-worst-case}
+#### A large score at any offset
+
+Fix $\Delta$ and a unit vector $\mathbf q$, and take $\mathbf k = \mathbf R_\Delta\mathbf q$, also a unit vector. By
+@eq-pos-rope-relative the score at query position $t$ and key position $s = t - \Delta$ is $\mathbf q^\top\mathbf
+R_{-\Delta}\mathbf R_\Delta\mathbf q = 1$, the largest possible. A trained head can therefore attend strongly at any
+distance it needs; the decay concerns typical, slowly varying $h_c$, not all vectors.
+:::
+
+The base and head dimension change the curve. The eighth example evaluates $A$ for the configuration of SmolLM2-135M,
+whose base is ten times larger than Su et al.'s.
+
+::: {#exm-pos-rope-decay-smollm2}
+#### Another configuration
+
+For $d_k = 64$ and $b = 100\,000$, the values of SmolLM2-135M's configuration file, $A(0) = 16.5$, $A(10) = 9.7$, $A(100) =
+6.2$, $A(1000) = 5.9$ and $A(5000) = 2.8$, against a long-run average bound of $\frac{2}{64}\sum_{c=1}^{32}\sqrt c = 3.85$.
+The larger base makes the slow pairs slower, so $A$ settles more slowly than for $b = 10\,000$.
+:::
+
+Only the size of the offset matters for $A$, not its sign. The ninth example proves this in one line, so that the plot
+for positive offsets covers keys after the query as well.
+
+::: {#exm-pos-rope-decay-symmetric}
+#### Symmetry in the offset
+
+$S_c(-\Delta) = \sum_{c' < c}e^{-\mathrm i\Delta\theta_{c'}} = \overline{S_c(\Delta)}$, and conjugation preserves the
+modulus, so $A(-\Delta) = A(\Delta)$. In a causal model only $\Delta \ge 0$ occurs (keys precede the query), and in a
+bidirectional encoder both signs give the same bound.
+:::
+
+The last example puts numbers on the average statement of the exercises. It compares the long-run bound with the value at
+offset zero and with a direct average over offsets.
+
+::: {#exm-pos-rope-decay-average}
+#### Decay on average
+
+For $d_k = 128$, $\frac{2}{d_k}\sum_{c=1}^{64}\sqrt c = 5.39$, a sixth of $A(0) = 32.5$; the average of $A(\Delta)$ over
+$\Delta = 1, \dots, 20\,000$, computed directly, is $4.85$. The exercises below prove that the long-run average of $A$
+is at most $5.39$, and that the mean square of the score itself tends
+to $\frac12\sum_c|h_c|^2$, which for the constant pairs of @exm-pos-rope-decay-constant is $128$, a root mean square of
+$11.3$ against $128$ at offset zero.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks item 1 of the theorem on the smallest case. It compares the complex formula with the rotation
+of @def-pos-rope.
+
+::: {#exr-pos-rope-decay-one-pair}
+#### Item 1 for one pair
+
+For $d_k = 2$, $\mathbf q = (1, 0)$ and $\mathbf k = (0, 1)$, compute $h_0$ and the score $\operatorname{Re}(h_0e^{\mathrm
+i\Delta})$, and check it against $\mathbf q^\top\mathbf R_{s-t}\mathbf k$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\hat q_0 = 1$, $\hat k_0 = \mathrm i$, $h_0 = 1 \cdot \overline{\mathrm i} = -\mathrm i$, and $\operatorname{Re}(-\mathrm
+ie^{\mathrm i\Delta}) = \operatorname{Re}(-\mathrm i\cos\Delta + \sin\Delta) = \sin\Delta$. Directly, $\mathbf
+R(s - t)(0, 1) = (-\sin(s - t), \cos(s - t))$, whose first coordinate is $-\sin(s - t) = \sin\Delta$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the scores of a one-pair RoPE head built from a configuration over offsets $0, \dots,
+10$ and compares them with $\sin\Delta$.
+:::
+::::
+:::
+
+The Abel transformation is the one non-obvious step of the proof. The second exercise writes it out for two pairs, where
+every term is visible.
+
+::: {#exr-pos-rope-decay-abel-two}
+#### Summation by parts with two pairs
+
+For $d_k = 4$, write item 2 of the theorem term by term and verify it by expanding.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With $m = 2$, $S_1 = e^{\mathrm i\Delta\theta_0}$, $S_2 = e^{\mathrm i\Delta\theta_0} + e^{\mathrm i\Delta\theta_1}$ and
+$h_2 = 0$, the right-hand side is $-S_1(h_1 - h_0) - S_2(0 - h_1) = -e^{\mathrm i\Delta\theta_0}h_1 + e^{\mathrm
+i\Delta\theta_0}h_0 + e^{\mathrm i\Delta\theta_0}h_1 + e^{\mathrm i\Delta\theta_1}h_1 = h_0e^{\mathrm i\Delta\theta_0} +
+h_1e^{\mathrm i\Delta\theta_1}$, the left-hand side.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the unrotated query and key pairs of a two-pair RoPE head built from a configuration and
+evaluates both sides of the identity at several offsets.
+:::
+::::
+:::
+
+The third exercise collects the elementary properties of $A(\Delta)$ used in the examples. They hold for every base and
+head dimension.
+
+::: {#exr-pos-rope-decay-a-properties}
+#### Elementary bounds on $A$
+
+Show that $|S_c(\Delta)| \le c$, that $A(\Delta) \le A(0) = (d_k/2 + 1)/2$, and that $A(-\Delta) = A(\Delta)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$S_c(\Delta)$ is a sum of $c$ complex numbers of modulus one, so $|S_c(\Delta)| \le c = S_c(0)$ by the triangle
+inequality. Averaging over $c = 1, \dots, m$ with $m = d_k/2$ gives $A(\Delta) \le \frac1m\sum_{c=1}^mc = \frac{m + 1}{2}
+= A(0)$. Finally $S_c(-\Delta) = \overline{S_c(\Delta)}$ because $\overline{e^{\mathrm ix}} = e^{-\mathrm ix}$ for real
+$x$, and $|\bar z| = |z|$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reads the head dimension and RoPE base of a pinned model from its architecture summary and
+evaluates $A(\Delta)$ for $|\Delta| \le 2000$, checking the three properties.
+:::
+::::
+:::
+
+@exm-pos-rope-decay-worst-case found a large score at any offset. The fourth exercise turns it into a statement: no bound
+of the form "a function of $\Delta$ that tends to zero, times $\|\mathbf q\|\|\mathbf k\|$" can hold.
+
+::: {#exr-pos-rope-decay-no-uniform}
+#### No decay uniform in the vectors
+
+Show that $\sup\{|(\mathbf R_t\mathbf q)^\top(\mathbf R_s\mathbf k)| : \|\mathbf q\| = \|\mathbf k\| = 1,\ t - s =
+\Delta\} = 1$ for every integer $\Delta$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By Cauchy-Schwarz and the orthogonality of $\mathbf R_t$ and $\mathbf R_s$, every such score is at most $\|\mathbf
+R_t\mathbf q\|\|\mathbf R_s\mathbf k\| = 1$ in absolute value. Equality is attained by $\mathbf k = \mathbf R_s^\top\mathbf
+R_t\mathbf q = \mathbf R_{\Delta}\mathbf q$, a unit vector, for which $\mathbf R_s\mathbf k = \mathbf R_t\mathbf q$ and the
+score is $\|\mathbf R_t\mathbf q\|^2 = 1$. So the supremum is $1$ at every offset, and any function $C(\Delta)$ with
+$|{\text{score}}| \le C(\Delta)\|\mathbf q\|\|\mathbf k\|$ satisfies $C(\Delta) \ge 1$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: sets the key projection of a RoPE head built from a configuration so that the key equals the
+rotated query at offset 500, and reads the score.
+:::
+::::
+:::
+
+The first factor of the bound depends on the vectors, and the fifth exercise bounds it by their norms. The result shows
+that, without smoothness of $h_c$, the bound of the theorem is weaker than Cauchy-Schwarz.
+
+::: {#exr-pos-rope-decay-crude}
+#### The bound without smoothness
+
+Show that $\max_c|h_{c+1} - h_c| \le 2\max_c|\hat q_c||\hat k_c|$. For $\mathbf q, \mathbf k$ whose pairs all have equal
+lengths, deduce that the theorem gives $|\text{score}| \le 2A(\Delta)\|\mathbf q\|\|\mathbf k\|$, and compare with
+Cauchy-Schwarz for $d_k = 128$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$|h_{c+1} - h_c| \le |h_{c+1}| + |h_c|$ and $|h_c| = |\hat q_c||\hat k_c|$, with $h_{d_k/2} = 0$, which gives the first
+claim. If every pair of $\mathbf q$ has length $\|\mathbf q\|/\sqrt m$ and every pair of $\mathbf k$ length $\|\mathbf
+k\|/\sqrt m$, with $m = d_k/2$, then $\max|h_{c+1} - h_c| \le 2\|\mathbf q\|\|\mathbf k\|/m$ and the theorem gives
+$|\text{score}| \le \frac{2}{m}\|\mathbf q\|\|\mathbf k\|\cdot mA(\Delta) = 2A(\Delta)\|\mathbf q\|\|\mathbf k\|$. Since
+$A(\Delta) \ge 3.9$ over the offsets of @fig-pos-rope-decay, this exceeds the Cauchy-Schwarz bound $\|\mathbf q\|\|\mathbf
+k\|$ by a factor of at least $7.8$ there: the theorem helps only when consecutive $h_c$ are close.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the pairs $\hat q_c$, $\hat k_c$ of a trained RoPE head built from a configuration and
+reports how smoothly $h_c$ varies with $c$.
+:::
+::::
+:::
+
+The remaining exercises prove decay on average. The sixth exercise is the lemma on which all of them rest, the Cesàro
+mean of a rotating unit vector.
+
+::: {#exr-pos-rope-decay-cesaro}
+#### Averages of a rotation
+
+Let $\varphi \in \mathbb R \setminus 2\pi\mathbb Z$. Show that $\big|\frac1N\sum_{\Delta=0}^{N-1}e^{\mathrm
+i\Delta\varphi}\big| \le \frac{2}{N|1 - e^{\mathrm i\varphi}|}$, which tends to $0$ as $N \to \infty$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Since $e^{\mathrm i\varphi} \ne 1$, the geometric sum is $\sum_{\Delta=0}^{N-1}e^{\mathrm i\Delta\varphi} = \frac{1 -
+e^{\mathrm iN\varphi}}{1 - e^{\mathrm i\varphi}}$, whose numerator has modulus at most $2$. Dividing by $N$ gives the
+bound, and $|1 - e^{\mathrm i\varphi}| > 0$ does not depend on $N$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reads the rotary frequencies of a pinned model and evaluates the averages for the slowest and
+fastest pair at $N = 10^3, 10^4, 10^5$.
+:::
+::::
+:::
+
+The seventh exercise applies the lemma to $|S_c(\Delta)|^2$. Because the frequencies are distinct and smaller than one,
+every cross term averages out and only the diagonal remains.
+
+::: {#exr-pos-rope-decay-mean-square}
+#### The mean square of $S_c$
+
+Show that $\frac1N\sum_{\Delta=0}^{N-1}|S_c(\Delta)|^2 \to c$ as $N \to \infty$, for every $c \ge 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$|S_c(\Delta)|^2 = S_c\overline{S_c} = \sum_{a, a' < c}e^{\mathrm i\Delta(\theta_a - \theta_{a'})} = c + \sum_{a \ne
+a'}e^{\mathrm i\Delta(\theta_a - \theta_{a'})}$. Since $b > 1$, the frequencies $\theta_a = b^{-2a/d_k}$ are distinct and
+lie in $(0, 1]$, so for $a \ne a'$ the difference $\theta_a - \theta_{a'}$ is nonzero with modulus below $1 < 2\pi$, hence
+not in $2\pi\mathbb Z$. By @exr-pos-rope-decay-cesaro the average of each of the finitely many cross terms tends to $0$,
+and the average of $|S_c|^2$ tends to $c$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reads the rotary frequencies of a pinned model and computes the running mean of $|S_c(\Delta)|^2$
+for $c = 64$ against $N$.
+:::
+::::
+:::
+
+The eighth exercise passes from mean squares to the mean of $A$. Cauchy-Schwarz turns the limit of the previous exercise
+into a bound on the long-run average of the relative upper bound.
+
+::: {#exr-pos-rope-decay-average-bound}
+#### The average of $A$
+
+Show that $\limsup_{N\to\infty}\frac1N\sum_{\Delta=0}^{N-1}|S_c(\Delta)| \le \sqrt c$, and deduce that
+$\limsup_{N\to\infty}\frac1N\sum_{\Delta=0}^{N-1}A(\Delta) \le \frac{2}{d_k}\sum_{c=1}^{d_k/2}\sqrt c$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By Cauchy-Schwarz for the average over $\Delta$, $\frac1N\sum_\Delta|S_c(\Delta)| \le \big(\frac1N\sum_\Delta|S_c(\Delta)|^2
+\big)^{1/2}$, whose limit is $\sqrt c$ by @exr-pos-rope-decay-mean-square. The average of $A$ is $\frac2{d_k}\sum_c$ of the
+averages of $|S_c|$, a finite sum, and the $\limsup$ of a finite sum is at most the sum of the $\limsup$s.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reads the head dimension and base of a pinned model and compares the running average of
+$A(\Delta)$ with the bound.
+:::
+::::
+:::
+
+The bound of the previous exercise is a simple sum, and the ninth exercise evaluates it. It also compares its growth in
+$d_k$ with that of $A(0)$.
+
+::: {#exr-pos-rope-decay-ratio}
+#### How much decay on average
+
+Evaluate $\frac{2}{d_k}\sum_{c=1}^{d_k/2}\sqrt c$ for $d_k = 64$ and $d_k = 128$, compare with $A(0)$, and show that the
+ratio of the two is of order $1/\sqrt{d_k}$ for large $d_k$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The sums give $3.85$ for $d_k = 64$ (against $A(0) = 16.5$) and $5.39$ for $d_k = 128$ (against $32.5$). With $m = d_k/2$,
+comparing the sum with an integral, $\int_0^m\sqrt x\,dx \le \sum_{c=1}^m\sqrt c \le \int_1^{m+1}\sqrt x\,dx$, so
+$\frac1m\sum_c\sqrt c = \frac23\sqrt m\,(1 + O(1/m))$, while $A(0) = (m + 1)/2$. The ratio is $\frac{4}{3\sqrt m}(1 +
+O(1/m)) = \frac{4\sqrt 2}{3\sqrt{d_k}}(1 + O(1/d_k))$: $0.23$ for $d_k = 64$ and $0.17$ for $d_k = 128$ by the exact sums.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reads the head dimensions of the pinned models from their architecture summaries and tabulates the
+bound and $A(0)$ for each.
+:::
+::::
+:::
+
+The last exercise proves decay on average for the score itself, not for a bound. For fixed $\mathbf q$ and $\mathbf k$,
+the mean square of the score over many offsets is half the sum of the $|h_c|^2$, while at offset zero the score can be as
+large as the sum of the $|h_c|$.
+
+::: {#exr-pos-rope-decay-score-mean-square}
+#### The mean square of the score
+
+Let $g(\Delta) = (\mathbf R_t\mathbf q)^\top(\mathbf R_s\mathbf k)$ with $\Delta = t - s$. Show that
+$\frac1N\sum_{\Delta=0}^{N-1}g(\Delta)^2 \to \frac12\sum_c|h_c|^2$, and evaluate the limit for $\mathbf q = \mathbf k =
+(1, \dots, 1)$ with $d_k = 128$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Write $h_c = |h_c|e^{\mathrm i\phi_c}$; by item 1 of the theorem, $g(\Delta) = \sum_c|h_c|\cos(\Delta\theta_c + \phi_c)$.
+Then $g(\Delta)^2 = \sum_{c,c'}|h_c||h_{c'}|\cos(\Delta\theta_c + \phi_c)\cos(\Delta\theta_{c'} + \phi_{c'})$, and each
+product is $\frac12[\cos(\Delta(\theta_c - \theta_{c'}) + \phi_c - \phi_{c'}) + \cos(\Delta(\theta_c + \theta_{c'}) + \phi_c
++ \phi_{c'})]$. A term $\cos(\Delta\psi + \beta)$ is the real part of $e^{\mathrm i\beta}e^{\mathrm i\Delta\psi}$, whose
+average over $\Delta$ tends to $0$ when $\psi \notin 2\pi\mathbb Z$ (@exr-pos-rope-decay-cesaro). Here $\theta_c +
+\theta_{c'} \in (0, 2]$ is never in $2\pi\mathbb Z$, and $\theta_c - \theta_{c'}$ is not either for $c \ne c'$
+(@exr-pos-rope-decay-mean-square). The only term that survives is the first one with $c = c'$, which is the constant
+$\frac12$. So the average of $g^2$ tends to $\sum_c\frac12|h_c|^2$.
+
+For the all-ones vectors, $h_c = 2$ for each of the $64$ pairs, so the limit is $\frac12 \cdot 64 \cdot 4 = 128$, a root
+mean square of $11.3$, while $g(0) = 128$. The convergence is slow: the slowest pair has a wavelength of $54\,410$
+offsets, and the average over $\Delta < 20\,000$ is still about $206$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the scores of a RoPE head built from a configuration for a fixed query and key over
+offsets up to $10^5$ and plots their running mean square against the limit.
+:::
+::::
+:::
+::::
+
+## Attention with linear biases
+
+RoPE makes scores relative by rotating queries and keys. Press et al. reach the same goal more directly: they add no
+position to anything and instead subtract from each score a penalty proportional to the distance between query and key,
+with a different, fixed proportionality constant in each head [@pressTrainShortTest2021, Sec. 3]. Their motivation is
+extrapolation: the penalty is defined at every distance, so a model trained on short sequences can be run on longer ones.
+The definition below is their method in the notation of this section, for a causal head as in their language models.
+
+:::: {.statement-box}
+::: {#def-pos-alibi}
+#### Attention with linear biases
+
+A causal multi-head attention layer with $h$ heads uses **attention with linear biases (ALiBi)** if no position vector is
+added anywhere in the model and head $a \in \{1, \dots, h\}$ computes, for query position $t$ and key position $s$, the
+score
+$$S^{(a)}_{ts} = \frac{\mathbf q_t^\top\mathbf k_s}{\sqrt{d_k}} - \lambda_a(t - s) \quad (s \le t), \qquad S^{(a)}_{ts} =
+-\infty \quad (s > t),$$
+with the **slopes** $\lambda_a = 2^{-8a/h}$, which are fixed before training and not learned. The weights are the row-wise
+softmax of $\mathbf S^{(a)}$ and the output is that of @def-sup-scaled-dot-product-attention. The bias is added after the
+division by $\sqrt{d_k}$ [@pressTrainShortTest2021, Sec. 3, footnote 10].
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The slopes are the only parameters of the method, and they are set once. The first example lists them for eight heads,
+the configuration for which Press et al. first state them.
+
+::: {#exm-pos-alibi-eight-heads}
+#### Eight heads
+
+For $h = 8$, $\lambda_a = 2^{-a}$: $\frac12, \frac14, \frac18, \dots, \frac1{256}$, "the geometric sequence" of Press et
+al. [@pressTrainShortTest2021, Sec. 3]. The first head penalises each step of distance by half a unit of score, the last
+by $0.0039$.
+:::
+
+The bias is a matrix that depends on the positions only. The second example writes it for five positions, as in Press
+et al.'s Figure 3.
+
+::: {#exm-pos-alibi-matrix}
+#### The bias for five positions
+
+For $n = 5$ the bias of head $a$ is $\lambda_a$ times
+$$\begin{pmatrix} 0 & & & & \\ -1 & 0 & & & \\ -2 & -1 & 0 & & \\ -3 & -2 & -1 & 0 & \\ -4 & -3 & -2 & -1 & 0
+\end{pmatrix},$$
+with $-\infty$ above the diagonal. Query $5$ adds $\lambda_a\cdot(-4, -3, -2, -1, 0)$ to its scores with keys $1$ to
+$5$, Press et al.'s $m \cdot [-(i - 1), \dots, -2, -1, 0]$ with $i = 5$ and $m = \lambda_a$ [@pressTrainShortTest2021, Sec.
+3 and Figure 3].
+:::
+
+Different heads have very different slopes, so they see different ranges. The third example draws the bias of four of the
+eight heads on one colour scale.
+
+::: {#exm-pos-alibi-figure}
+#### Four heads side by side
+
+![ALiBi bias matrices $-\lambda_a(t - s)$ of heads $a = 1, 2, 4, 8$ of an eight-head layer for eight positions, on one
+colour scale; entries above the diagonal are masked. The steep head penalises distance strongly, the flat head hardly at
+all.](figures/pos-alibi-bias.svg){#fig-pos-alibi-bias width=100%}
+
+In @fig-pos-alibi-bias, the corner entry $(t, s) = (8, 1)$ is $-3.5$ for head $1$ and $-0.027$ for head $8$: the first
+head is local, the last almost indifferent to distance within this window.
+:::
+
+For sixteen heads Press et al. do not double the range but fill it in. The fourth example computes the sixteen slopes
+and shows how they interleave with the eight of the first example.
+
+::: {#exm-pos-alibi-sixteen-heads}
+#### Sixteen heads
+
+For $h = 16$, $\lambda_a = 2^{-a/2}$: $0.707, 0.5, 0.354, 0.25, \dots, 0.0055, 0.0039$. The even-numbered heads have the
+eight slopes of @exm-pos-alibi-eight-heads, and each odd-numbered one is the geometric mean of its neighbours, as Press et
+al. describe: "we interpolate those 8 slopes by geometrically averaging every consecutive pair"
+[@pressTrainShortTest2021, Sec. 3].
+:::
+
+The formula $2^{-8a/h}$ applies to any number of heads, with the same last slope. The fifth example evaluates it for a
+number of heads that is not a power of two.
+
+::: {#exm-pos-alibi-twelve-heads}
+#### Twelve heads
+
+For $h = 12$, $\lambda_a = 2^{-2a/3}$: $0.630, 0.397, 0.25, 0.157, 0.099, 0.0625, \dots, 0.0039$. As for every $h$, the
+first slope equals the ratio, $2^{-8/h}$, and the last is $2^{-8} = 1/256$ [@pressTrainShortTest2021, Sec. 3]. More heads
+place more slopes between $2^{-8/h}$ and $1/256$, densest near $0$, which is what Press et al. found to work best.
+:::
+
+When all content scores are equal, the bias alone decides the weights. The sixth example computes them for the steepest
+head of an eight-head layer, where the weights fall off geometrically.
+
+::: {#exm-pos-alibi-zero-content}
+#### Weights from the bias alone
+
+If $\mathbf q_t^\top\mathbf k_s$ is the same for all $s \le t$, the weights of query $t = 5$ in a head with $\lambda =
+\frac12$ are proportional to $e^{-\lambda(5 - s)}$: $0.429, 0.260, 0.158, 0.096, 0.058$ for distances $0$ to $4$. The mean
+distance is $1.09$; the head looks mostly at the current and the previous token.
+:::
+
+A geometric decay has a half-life. The seventh example computes, for three slopes, the distance over which the bias halves
+the relative weight of a key, a direct measure of each head's range.
+
+::: {#exm-pos-alibi-half-life}
+#### Half-lives
+
+Moving a key one step further multiplies its unnormalised weight by $e^{-\lambda_a}$, so the weight halves every $\ln
+2/\lambda_a$ positions: $1.4$ positions for $\lambda = \frac12$, $11$ for $\lambda = \frac1{16}$ and $177$ for $\lambda =
+\frac1{256}$. A layer of eight heads thus covers ranges from a couple of tokens to a couple of hundred, before the content
+scores are taken into account.
+:::
+
+The method was designed for extrapolation. The eighth example evaluates the bias at a distance a model trained on $L =
+1024$ tokens never saw, the setting of Press et al.'s largest experiment.
+
+::: {#exm-pos-alibi-extrapolation}
+#### Beyond the training length
+
+Press et al. train a model on $L = 1024$ tokens and evaluate it on $2048$ [@pressTrainShortTest2021, Sec. 1]. At distance
+$2047$ the bias is $-1023.5$ for $\lambda = \frac12$, which removes the key entirely, and $-8.0$ for $\lambda =
+\frac1{256}$, a factor $e^{-8} = 3.4 \times 10^{-4}$ relative to a key at distance $0$ with the same content score. Both
+are defined, unlike the missing row of @exm-pos-learned-no-extrapolation, and both continue the pattern seen in training.
+:::
+
+ALiBi has no parameters, but it changes the memory of the mask. The ninth example counts it, following Press et al.'s
+remark that the mask becomes one matrix per head.
+
+::: {#exm-pos-alibi-memory}
+#### The size of the mask
+
+A causal mask is one $n \times n$ matrix; with ALiBi the mask "is a slightly larger $n \times L \times L$", one matrix per
+head [@pressTrainShortTest2021, Sec. 3], in their notation $n$ heads and length $L$. With $h = 16$ heads, $n = 2048$
+positions and two bytes per entry, it holds $16 \times 2048^2 = 6.7 \times 10^7$ entries, $134$ MB, shared by all layers
+and all sequences of a batch; implementations that add $-\lambda_a(t - s)$ on the fly avoid storing it.
+:::
+
+The last example compares ALiBi with RoPE on the same footing. Both make scores relative, but their dependence on the
+distance is of a different kind.
+
+::: {#exm-pos-alibi-versus-rope}
+#### ALiBi and RoPE
+
+In a RoPE head the score of query $t$ and key $s$ is $\mathbf q_t^\top\mathbf R_{s-t}\mathbf k_s/\sqrt{d_k}$
+(@thm-pos-rope-relative); in an ALiBi head it is $\mathbf q_t^\top\mathbf k_s/\sqrt{d_k} - \lambda_a(t - s)$. Both depend on
+the positions only through $t - s$. RoPE mixes position into the content term and keeps it bounded by $\|\mathbf
+q_t\|\|\mathbf k_s\|/\sqrt{d_k}$ at every distance, while ALiBi keeps content and position separate and adds a penalty that
+grows without bound. The last exercise shows that this difference is essential.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise applies the slope formula to a small layer. It is the configuration of a model with four heads.
+
+::: {#exr-pos-alibi-four-heads}
+#### Four heads
+
+Compute the slopes for $h = 4$ and the bias of each head between a query at position $100$ and a key at position $1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\lambda_a = 2^{-2a}$: $0.25$, $0.0625$, $0.015625$ and $0.00390625$. The distance is $99$, so the biases are $-24.75$,
+$-6.19$, $-1.55$ and $-0.39$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds a four-head ALiBi model from a configuration and reads its slopes from the
+architecture summary.
+:::
+::::
+:::
+
+Press et al. describe the slopes for sixteen heads as an interpolation of those for eight. The second exercise proves that
+this holds for every $h$, which explains why the general formula has its form.
+
+::: {#exr-pos-alibi-interpolation}
+#### Doubling the heads
+
+Write $\lambda^{(h)}_a = 2^{-8a/h}$ and $\lambda^{(h)}_0 = 1$. Show that $\lambda^{(2h)}_{2a} = \lambda^{(h)}_a$ and
+$\lambda^{(2h)}_{2a-1} = \sqrt{\lambda^{(h)}_{a-1}\lambda^{(h)}_a}$ for $a = 1, \dots, h$, and that the first term and the
+ratio of the sequence $(\lambda^{(h)}_a)$ are both $2^{-8/h}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\lambda^{(2h)}_{2a} = 2^{-8 \cdot 2a/(2h)} = 2^{-8a/h} = \lambda^{(h)}_a$, and $\sqrt{\lambda^{(h)}_{a-1}\lambda^{(h)}_a}
+= 2^{-8(2a - 1)/(2h)} = \lambda^{(2h)}_{2a-1}$; for $a = 1$ this uses $\lambda^{(h)}_0 = 2^0 = 1$. The first term is
+$\lambda^{(h)}_1 = 2^{-8/h}$ and the ratio $\lambda^{(h)}_{a+1}/\lambda^{(h)}_a = 2^{-8/h}$, as Press et al. state: "the
+geometric sequence that starts at $2^{-8/n}$ and uses that same value as its ratio" [@pressTrainShortTest2021, Sec. 3].
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds ALiBi models with 8 and 16 heads from configurations and compares their slopes.
+:::
+::::
+:::
+
+ALiBi is a relative method, like RoPE. The third exercise proves the shift invariance that @thm-pos-rope-relative gives
+for RoPE, now for ALiBi, where it is immediate.
+
+::: {#exr-pos-alibi-shift}
+#### Shift invariance
+
+Show that the ALiBi scores, weights and outputs of a sequence do not change when all positions are shifted by the same
+integer $\tau$, and that this fails for a learned absolute table.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The content term involves no position and the bias $-\lambda_a((t + \tau) - (s + \tau)) = -\lambda_a(t - s)$ is
+unchanged; the mask compares $s + \tau$ with $t + \tau$, which is the same as comparing $s$ with $t$. So every score is
+unchanged, hence every weight and output. With a learned table the input at $t$ becomes $\mathbf e_{x_t} + \mathbf
+p_{t+\tau}$, a different vector whenever $\mathbf p_{t+\tau} \ne \mathbf p_t$
+(@exr-pos-learned-distinct-rows).
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the attention weights of an ALiBi model built from a configuration for one sentence at
+two position offsets and compares them.
+:::
+::::
+:::
+
+The softmax ignores anything added to a whole row. The fourth exercise uses this to show that the ALiBi bias is equivalent
+to a bias that depends on the key position alone, a fact used again in the last exercises.
+
+::: {#exr-pos-alibi-key-only}
+#### A bias on the key alone
+
+Show that replacing $-\lambda_a(t - s)$ by $+\lambda_a s$, or by $-\lambda_a(t - s) + r(t)$ for any function $r$, leaves
+the weights of every ALiBi head unchanged.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For any row $(z_s)$ and constant $C$, $\frac{e^{z_s + C}}{\sum_u e^{z_u + C}} = \frac{e^Ce^{z_s}}{e^C\sum_ue^{z_u}} =
+\frac{e^{z_s}}{\sum_ue^{z_u}}$. In row $t$, adding $r(t)$ to every allowed score adds a constant, and the masked entries
+stay $-\infty$. With $r(t) = \lambda_at$ the bias becomes $-\lambda_a(t - s) + \lambda_at = \lambda_as$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the attention weights of an ALiBi head built from a configuration and recomputes them
+from its content scores with the key-only bias $\lambda_a s$.
+:::
+::::
+:::
+
+The fifth exercise makes @exm-pos-alibi-zero-content general. Without content, each ALiBi head is a truncated geometric
+distribution over distances.
+
+::: {#exr-pos-alibi-geometric}
+#### A truncated geometric distribution
+
+If all content scores of row $t$ are equal, show that the weight at distance $\delta = t - s$ is $\frac{(1 -
+e^{-\lambda})e^{-\lambda\delta}}{1 - e^{-\lambda t}}$ for $\delta = 0, \dots, t - 1$, and that as $t \to \infty$ the mean
+distance tends to $1/(e^\lambda - 1)$. Evaluate it for $\lambda = \frac12$ and $\lambda = \frac1{256}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Equal content scores cancel in the softmax (@exr-pos-alibi-key-only), so the weights are proportional to
+$e^{-\lambda\delta}$, with normalising sum $\sum_{\delta=0}^{t-1}e^{-\lambda\delta} = \frac{1 - e^{-\lambda t}}{1 -
+e^{-\lambda}}$. As $t \to \infty$ the weights tend to $(1 - r)r^\delta$ with $r = e^{-\lambda}$, a geometric distribution
+with mean $\frac{r}{1 - r} = \frac{1}{e^\lambda - 1}$. This is $1.54$ for $\lambda = \frac12$ and $255.5$ for $\lambda =
+\frac1{256}$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the weights of an ALiBi model built from a configuration whose query projection is set
+to zero, and compares them with the truncated geometric distribution.
+:::
+::::
+:::
+
+Content scores are not equal in a trained model, but they are bounded. The sixth exercise proves that the bias then
+still limits how much weight distant keys can receive, which is the precise form of ALiBi's "inductive bias towards
+recency" [@pressTrainShortTest2021, Sec. 3].
+
+::: {#exr-pos-alibi-recency}
+#### A recency bound
+
+Suppose $|\mathbf q_t^\top\mathbf k_s|/\sqrt{d_k} \le \kappa$ for all $s \le t$. Show that the total weight of keys at
+distance at least $D$ in a head with slope $\lambda$ is at most $\frac{e^{2\kappa}e^{-\lambda D}}{1 - e^{-\lambda}}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The weight of key $s$ is $e^{S_{ts}}/\sum_{u \le t}e^{S_{tu}}$. The denominator is at least its term $u = t$, which is
+$e^{S_{tt}} \ge e^{-\kappa}$ since the bias vanishes at distance $0$. The numerators with $t - s = \delta \ge D$ are at most
+$e^{\kappa}e^{-\lambda\delta}$, and summing over $\delta \ge D$ (more terms only increase the sum) gives
+$e^\kappa\frac{e^{-\lambda D}}{1 - e^{-\lambda}}$. Dividing, the total weight is at most $\frac{e^{2\kappa}e^{-\lambda
+D}}{1 - e^{-\lambda}}$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the content scores and weights of a trained ALiBi model built from a configuration,
+measures $\kappa$ per head, and compares the weight beyond distance $D$ with the bound.
+:::
+::::
+:::
+
+The bound can be turned around to give each head an effective window. The seventh exercise computes the distance beyond
+which a head can put at most one percent of its weight.
+
+::: {#exr-pos-alibi-window}
+#### An effective window
+
+With $\kappa = 1$ and a tolerance $\varepsilon = 0.01$, find the smallest $D$ for which the bound of
+@exr-pos-alibi-recency is at most $\varepsilon$, for $\lambda = \frac12$, $\frac1{16}$ and $\frac1{256}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The bound is at most $\varepsilon$ if and only if $D \ge \frac1\lambda\big(2\kappa + \ln\frac{1}{\varepsilon(1 -
+e^{-\lambda})}\big)$. For $\lambda = \frac12$: $2(2 + \ln 254.2) = 15.1$, so $D = 16$. For $\lambda = \frac1{16}$: $D =
+151$. For $\lambda = \frac1{256}$: $256(2 + \ln 25\,650) = 3111.0$, so $D = 3111$. The steep head is confined to a few
+tokens whatever its content; the flat head can reach a few thousand.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the attention weights of a trained ALiBi model built from a configuration and reports,
+per head, the distance beyond which it puts less than one percent of its weight.
+:::
+::::
+:::
+
+ALiBi adds work to every score, and the eighth exercise compares it with the work of the scores themselves. It shows that
+the method is essentially free, as Press et al. report.
+
+::: {#exr-pos-alibi-cost}
+#### The cost of the bias
+
+Count the additions ALiBi adds to a causal head on $n$ tokens, and compare with the multiply-adds of $\mathbf Q\mathbf
+K^\top$ restricted to $s \le t$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+There are $\frac{n(n + 1)}2$ allowed pairs, each receiving one addition (and one multiplication by $\lambda_a$ if the bias
+is computed on the fly). The scores take $d_k$ multiply-adds per pair, so the ratio is $1/d_k$, or at most $2/d_k$ with
+the multiplication: under $2\%$ for $d_k = 128$. Press et al. find no measurable slowdown in training and inference
+relative to sinusoidal positions [@pressTrainShortTest2021, Sec. 1 and Figure 2].
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reads the forward FLOPs per token of ALiBi and RoPE models built from configurations from their
+architecture summaries and compares them.
+:::
+::::
+:::
+
+The ninth exercise shows that an ALiBi head is an ordinary head with one more coordinate in its queries and keys. It
+combines @exr-pos-alibi-key-only with the construction of @exr-pos-learned-linear-bias.
+
+::: {#exr-pos-alibi-augmented}
+#### One extra coordinate
+
+Let $\tilde{\mathbf q}_t = (\mathbf q_t, \sqrt{d_k}\lambda_a) \in \mathbb R^{d_k + 1}$ and $\tilde{\mathbf k}_s =
+(\mathbf k_s, s)$. Show that causal attention with scores $\tilde{\mathbf q}_t^\top\tilde{\mathbf k}_s/\sqrt{d_k}$ has
+the same weights as the ALiBi head $a$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\tilde{\mathbf q}_t^\top\tilde{\mathbf k}_s/\sqrt{d_k} = \mathbf q_t^\top\mathbf k_s/\sqrt{d_k} + \lambda_as$. By
+@exr-pos-alibi-key-only this differs from the ALiBi score $\mathbf q_t^\top\mathbf k_s/\sqrt{d_k} - \lambda_a(t - s)$ by
+$\lambda_at$, a constant in row $t$, so the weights agree. The extra key coordinate is an absolute position $s$, which
+grows without bound; it is harmless here because only its product with a fixed query coordinate enters, but it would not
+be a sensible learned embedding (@exm-pos-learned-desiderata).
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: compares the attention weights of an ALiBi head built from a configuration with those
+computed from its queries and keys augmented as in the exercise.
+:::
+::::
+:::
+
+The last exercise proves that RoPE cannot imitate ALiBi. A RoPE score, as a function of the offset, keeps coming back
+close to its value at offset zero, while the ALiBi bias decreases without limit.
+
+::: {#exr-pos-alibi-rope-recurrence}
+#### RoPE scores recur
+
+Let $\mathbf q, \mathbf k \in \mathbb R^{d_k}$ and $g(\Delta) = \mathbf q^\top\mathbf R_\Delta\mathbf k$. Show that for
+every $\varepsilon > 0$ there are infinitely many integers $\Delta > 0$ with $|g(\Delta) - g(0)| \le \varepsilon$.
+Conclude that no RoPE head with fixed $\mathbf q, \mathbf k$ reproduces a bias $-\lambda\Delta$ with $\lambda > 0$, even up
+to a bounded error.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $m = d_k/2$, $\alpha_c = \theta_c/2\pi$, and $\|x\|$ the distance from $x$ to the nearest integer. Fix an integer $N
+\ge 1$ and cut the cube $[0, 1)^m$ into $N^m$ boxes of side $1/N$. The $N^m + 1$ points $(\{\Delta\alpha_0\}, \dots,
+\{\Delta\alpha_{m-1}\})$ of fractional parts, $\Delta = 0, \dots, N^m$, cannot lie in distinct boxes, so two of them,
+$\Delta_1 < \Delta_2$, share a box; then $\Delta = \Delta_2 - \Delta_1 \in [1, N^m]$ has $\|\Delta\alpha_c\| < 1/N$ for every
+$c$ (Dirichlet's simultaneous approximation). For such $\Delta$, each angle $\Delta\theta_c$ is within $2\pi/N$ of a
+multiple of $2\pi$, so each block satisfies $\|\mathbf R(\Delta\theta_c) - \mathbf I\| = 2|\sin(\Delta\theta_c/2)| \le
+2\pi/N$ in operator norm, and so does $\mathbf R_\Delta - \mathbf I$. Hence $|g(\Delta) - g(0)| = |\mathbf q^\top(\mathbf
+R_\Delta - \mathbf I)\mathbf k| \le \frac{2\pi}{N}\|\mathbf q\|\|\mathbf k\| \le \varepsilon$ once $N \ge
+2\pi\|\mathbf q\|\|\mathbf k\|/\varepsilon$.
+
+There are infinitely many such $\Delta$: if all of them, for all large $N$, were at most some $B$, one $\Delta \le B$ would
+serve for infinitely many $N$, so $\|\Delta\alpha_c\| = 0$ for all $c$ and $\mathbf R_\Delta = \mathbf I$; then every
+multiple $j\Delta$ has $\mathbf R_{j\Delta} = \mathbf I$ and $g(j\Delta) = g(0)$, infinitely many offsets after all.
+
+If $|g(\Delta) - (c_0 - \lambda\Delta)| \le E$ for all $\Delta > 0$ and constants $c_0$, $E$, then $g(\Delta) \le c_0 + E -
+\lambda\Delta \to -\infty$, contradicting $g(\Delta) \ge g(0) - \varepsilon$ for infinitely many $\Delta$. (Bounded
+$|g| \le \|\mathbf q\|\|\mathbf k\|$ already gives this; recurrence says more: the score returns near its value at offset
+zero, so a RoPE head never forgets a direction for good.)
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the scores of a RoPE head built from a configuration for a fixed query and key over
+offsets up to $10^5$ and lists the offsets where they come back within $0.01$ of the score at offset zero.
+:::
+::::
+:::
+::::

@@ -526,8 +526,18 @@ website:
           href: fundamentals-of-ai/index.qmd
           contents:
             - fundamentals-of-ai/notation/index.qmd
-            - text: 'Modern architectures <span class="sidebar-badge">planned</span>'
+            - section: "Modern architectures"
               href: fundamentals-of-ai/modern-architectures/index.qmd
+              contents:
+                - fundamentals-of-ai/modern-architectures/decoder-only-models.qmd
+                - fundamentals-of-ai/modern-architectures/residual-stream-and-normalisation.qmd
+                - fundamentals-of-ai/modern-architectures/positional-encodings.qmd
+                - fundamentals-of-ai/modern-architectures/attention-variants.qmd
+                - fundamentals-of-ai/modern-architectures/mixture-of-experts.qmd
+                - fundamentals-of-ai/modern-architectures/state-space-models.qmd
+                - fundamentals-of-ai/modern-architectures/long-context.qmd
+                - fundamentals-of-ai/modern-architectures/exercises.qmd
+                - fundamentals-of-ai/modern-architectures/modern-architectures-references.qmd
             - text: 'Pretraining and scaling <span class="sidebar-badge">planned</span>'
               href: fundamentals-of-ai/pretraining-and-scaling/index.qmd
             - text: 'Hardware and parallelism <span class="sidebar-badge">planned</span>'

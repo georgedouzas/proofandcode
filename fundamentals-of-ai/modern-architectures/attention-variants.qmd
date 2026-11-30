@@ -1,0 +1,2253 @@
+---
+pagetitle: "Attention variants and their cost"
+---
+
+# Attention variants and their cost {#sec-attention-variants}
+
+Fundamentals of Machine Learning defines scaled dot-product attention (@def-sup-scaled-dot-product-attention) and
+multi-head attention (@def-sup-multi-head-attention), and notes that self-attention costs $O(n^2 d)$. A decoder-only
+model built from them pays two prices as the context grows. The first is arithmetic: the score matrices grow as $n^2$.
+The second is memory: during generation every layer keeps the keys and values of all earlier positions, and for long
+contexts or large batches this store outweighs the model's weights. This section counts both costs exactly and studies
+the two families of variants that modern decoders use to reduce them. Grouped-query attention shares keys and values
+between query heads and shrinks the stored keys and values by the factor $h/h_{\text{kv}}$. Sliding-window attention
+limits each position to the last $w$ positions and makes the arithmetic linear in $n$, while the information that a
+position can collect still grows with depth, by $w - 1$ positions per layer.
+
+The counts here are the ones that later chapters take as given. The hardware chapter turns FLOP counts into time, and the
+chapter on inference and decoding explains how the key-value cache is filled and read during generation, of which this
+section computes only the size. Throughout, a layer acts on $n$ tokens of width $d$, with $h$ query heads of dimension
+$d_k = d/h$, so $h d_k = d$, and a model has $D$ layers.
+
+For more on this topic, see @bishop2024deeplearning [Sec. 12.1.8], @shazeerFastTransformerDecoding2019 and
+@ainslieGQATrainingGeneralized2023.
+
+## Grouped-query attention
+
+In multi-head attention every query head has its own key and value projections. Shazeer observed that, when a decoder
+generates one token at a time, reloading the keys and values of all heads dominates the time of a step, and proposed to
+let all heads share one key and one value projection, which he called multi-query attention
+[@shazeerFastTransformerDecoding2019, Secs. 2.4.1 and 3]. Ainslie et al. interpolate between the two extremes: the
+query heads are split into groups, and each group shares one key head and one value head
+[@ainslieGQATrainingGeneralized2023, Sec. 2.2]. The definition below states this for a causal decoder, which is the
+setting of this chapter; the mask is the one of the decoder block of Fundamentals of Machine Learning, applied before
+the softmax.
+
+:::: {.statement-box}
+::: {#def-att-grouped-query-attention}
+#### Grouped-query attention
+
+Let $h$ be the number of query heads, $d_k$ the head dimension and $h_{\text{kv}}$ a divisor of $h$. The **group** of
+query head $i \in \{1, \dots, h\}$ is $\kappa(i) = \lceil i\, h_{\text{kv}} / h \rceil \in \{1, \dots, h_{\text{kv}}\}$, so
+that each key-value head $j$ serves the $h/h_{\text{kv}}$ consecutive query heads $(j-1)h/h_{\text{kv}} + 1, \dots,
+j h/h_{\text{kv}}$. A **causal grouped-query attention** layer has query projections $\mathbf W^Q_i \in \mathbb
+R^{d \times d_k}$ for $i = 1, \dots, h$, key and value projections $\mathbf W^K_j, \mathbf W^V_j \in \mathbb R^{d \times
+d_k}$ for $j = 1, \dots, h_{\text{kv}}$, and an output projection $\mathbf W_O \in \mathbb R^{h d_k \times d}$. It maps
+$\mathbf X \in \mathbb R^{n \times d}$ to
+$$
+\operatorname{GQA}(\mathbf X) = \operatorname{Concat}(\mathbf H_1, \dots, \mathbf H_h)\,\mathbf W_O, \qquad
+\mathbf H_i = \operatorname{softmax}\!\Big(\frac{\mathbf X\mathbf W^Q_i (\mathbf X\mathbf W^K_{\kappa(i)})^\top}{\sqrt{d_k}}
++ \mathbf M\Big)\,\mathbf X\mathbf W^V_{\kappa(i)},
+$$
+where the softmax acts on each row and the **causal mask** $\mathbf M \in \{0, -\infty\}^{n \times n}$ has $M_{ts} = 0$
+for $s \le t$ and $M_{ts} = -\infty$ for $s > t$. The case $h_{\text{kv}} = h$ is (causal) **multi-head attention**
+(MHA), and the case $h_{\text{kv}} = 1$ is **multi-query attention** (MQA).
+:::
+
+::::
+
+The definition keeps the query side of multi-head attention untouched and only ties key and value projections inside a
+group. Ainslie et al. write GQA-$G$ for the layer with $G$ groups, so their $G$ is $h_{\text{kv}}$ here; GQA-$1$ is MQA
+and GQA-$H$ is MHA [@ainslieGQATrainingGeneralized2023, Sec. 2.2]. They also give a way to obtain such a layer from a
+trained multi-head checkpoint instead of training it from scratch: each key (and value) projection of a group is
+replaced by the mean of the projections of the original heads in the group, $\mathbf W^K_j = \frac{h_{\text{kv}}}{h}
+\sum_{i : \kappa(i) = j} \mathbf W^K_{i, \text{MHA}}$, and the converted model is then trained for a small fraction
+$\alpha$ of its original pretraining steps, which they call uptraining
+[@ainslieGQATrainingGeneralized2023, Secs. 2.1 and 2.2]. Mean pooling worked better in their ablation than keeping the
+first head or initialising the shared heads at random [@ainslieGQATrainingGeneralized2023, Sec. 3.3, Fig. 4]. The
+examples and exercises below study both the layer and this conversion.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example checks that the definition contains multi-head attention as defined in Fundamentals of Machine
+Learning. Setting $h_{\text{kv}} = h$ must give back one key and one value projection per head.
+
+::: {#exm-att-gqa-is-mha}
+#### Multi-head attention as $h_{\text{kv}} = h$
+
+If $h_{\text{kv}} = h$, then $\kappa(i) = \lceil i \cdot h / h \rceil = i$, so head $i$ uses its own $\mathbf W^K_i$ and
+$\mathbf W^V_i$, and the layer is @def-sup-multi-head-attention with $d_v = d_k$ and the causal mask added to the scores.
+:::
+
+The opposite extreme keeps a single key head and a single value head. It is the layer that Shazeer introduced, written
+in his code as the multi-head layer with the head index removed from the key and value tensors.
+
+::: {#exm-att-gqa-is-mqa}
+#### Multi-query attention as $h_{\text{kv}} = 1$
+
+If $h_{\text{kv}} = 1$, then $\kappa(i) = \lceil i/h \rceil = 1$ for every $i \le h$, so all $h$ query heads attend over
+the same keys $\mathbf X\mathbf W^K_1$ and read the same values $\mathbf X\mathbf W^V_1$. Shazeer describes the layer as
+"identical except that the different heads share a single set of keys and values"
+[@shazeerFastTransformerDecoding2019, Sec. 3].
+:::
+
+Between the extremes the group map $\kappa$ is a step function. With eight query heads and two key-value heads the first
+four heads share one pair of projections and the last four the other, as drawn in the figure.
+
+::: {#exm-att-gqa-eight-two}
+#### Eight query heads in two groups
+
+For $h = 8$ and $h_{\text{kv}} = 2$, $\kappa(i) = \lceil i/4 \rceil$ takes the values $1, 1, 1, 1, 2, 2, 2, 2$. Each
+key-value head serves $h/h_{\text{kv}} = 4$ query heads. @fig-att-head-groups shows the assignment for $h = 8$ and the
+three choices $h_{\text{kv}} = 8, 2, 1$.
+
+![Which key-value head $j$ each query head $i$ reads, for $h = 8$: one per head (multi-head), one per group of four
+(grouped-query, $h_{\text{kv}} = 2$) and one for all (multi-query).](figures/att-head-groups.svg){#fig-att-head-groups
+width=85%}
+:::
+
+A small open model uses grouped-query attention with an odd number of heads. Its published configuration gives the
+numbers that this section uses as a running example.
+
+::: {#exm-att-gqa-smollm}
+#### The configuration of SmolLM2-135M
+
+The configuration file of SmolLM2-135M lists width $d = 576$, $h = 9$ attention heads, $h_{\text{kv}} = 3$ key-value
+heads, $D = 30$ layers, feed-forward width $d_{\text{ff}} = 1536$, a context of $8192$ positions and weights stored in
+bfloat16 (two bytes per value). So $d_k = 576/9 = 64$, and each key-value head serves three query heads:
+$\kappa = (1, 1, 1, 2, 2, 2, 3, 3, 3)$.
+:::
+
+The first saving of grouped-query attention is in parameters. Counting the four projection matrices of one layer shows
+how much of the attention block the key and value projections occupy.
+
+::: {#exm-att-gqa-parameters}
+#### Parameters of one attention layer
+
+The query and output projections hold $d \cdot h d_k + h d_k \cdot d = 2d^2$ weights, and the key and value projections
+$2 d \cdot h_{\text{kv}} d_k = 2d^2 h_{\text{kv}}/h$. For SmolLM2-135M this is $2 \cdot 576^2 + 2 \cdot 576 \cdot 192 =
+663\,552 + 221\,184 = 884\,736$ weights per layer, against $4 \cdot 576^2 = 1\,327\,104$ for multi-head attention with
+nine key-value heads: one third fewer.
+:::
+
+Shazeer compared his multi-query model with a multi-head baseline at equal parameter count, by widening the feed-forward
+layers. The arithmetic shows that the widening exactly pays back the removed key and value heads.
+
+::: {#exm-att-gqa-shazeer-budget}
+#### Shazeer's equal-parameter comparison
+
+Shazeer's baseline is an encoder-decoder with $6 + 6$ layers, $d = 1024$, $h = 8$, $d_k = 128$ and $d_{\text{ff}} = 4096$;
+the multi-query model widens $d_{\text{ff}}$ to $5440$ [@shazeerFastTransformerDecoding2019, Sec. 4.1]. One attention layer
+loses $2 \cdot 1024 \cdot (1024 - 128) = 1\,835\,008$ key and value weights; the model has $6$ encoder self-attention,
+$6$ decoder self-attention and $6$ cross-attention layers, so it loses $18 \cdot 1\,835\,008 = 33\,030\,144$ weights. Each
+of its $12$ feed-forward layers gains $2 \cdot 1024 \cdot 1344 = 2\,752\,512$, in total $33\,030\,144$: the same number
+(biases ignored).
+:::
+
+The conversion of a checkpoint is easiest to see with one-dimensional heads. Mean pooling acts on the projection
+matrices, and by linearity also on the keys they produce.
+
+::: {#exm-att-gqa-mean-pool}
+#### Mean pooling two key heads
+
+Let $d = 2$, $d_k = 1$ and a group of two heads with key projections $\mathbf W^K_1 = (1, 0)^\top$ and $\mathbf W^K_2 =
+(0, 1)^\top$. Mean pooling gives $\mathbf W^K = (\tfrac12, \tfrac12)^\top$. For the token $\mathbf x = (2, 4)$ the two
+original keys are $2$ and $4$ and the pooled key is $3$, their mean.
+:::
+
+Mean pooling preserves the keys on average but not the attention weights, because the softmax is not linear. A
+two-position example shows the gap.
+
+::: {#exm-att-gqa-pool-softmax}
+#### The softmax does not commute with pooling
+
+Take one query head with query $q = 1$ ($d_k = 1$, scaling ignored) and two positions whose keys are $(0, 2)$ under head
+projection 1 and $(0, -2)$ under head projection 2. The weights with the first keys are $(0.119, 0.881)$ and with the
+second $(0.881, 0.119)$; their mean is $(0.5, 0.5)$. The pooled keys are $(0, 0)$, which also give $(0.5, 0.5)$. With
+keys $(0, 2)$ and $(0, 4)$ instead, the mean of the weights is $(0.069, 0.931)$ but the pooled keys $(0, 3)$ give
+$(0.047, 0.953)$. Pooling is exact on the keys and only approximate on the weights, which is why uptraining is needed.
+:::
+
+What grouped-query attention buys in practice is speed of generation at almost the quality of multi-head attention.
+Ainslie et al. measured both on an uptrained T5-XXL.
+
+::: {#exm-att-gqa-ainslie-table}
+#### Quality and time after uptraining
+
+With $\alpha = 0.05$, the multi-head T5-XXL needs $1.51$ s per sample and scores $47.2$ on average; the uptrained
+multi-query model needs $0.24$ s and scores $46.6$, and the uptrained model with eight groups needs $0.28$ s and scores
+$47.1$ [@ainslieGQATrainingGeneralized2023, Table 1]. The eight-group model recovers most of the quality lost by
+multi-query attention for a time $17\%$ higher than multi-query.
+:::
+
+The last example counts the layers that the definition allows for a given number of query heads. Only divisors of $h$
+are possible, which constrains the design more for some $h$ than for others.
+
+::: {#exm-att-gqa-divisors}
+#### Which $h_{\text{kv}}$ are possible
+
+For $h = 32$ the possible $h_{\text{kv}}$ are $1, 2, 4, 8, 16, 32$, six layers from multi-query to multi-head, with key
+and value parameters $2d^2/32, \dots, 2d^2$. For SmolLM2-135M, $h = 9$ allows only $1, 3, 9$: the model uses the middle
+one. GPT-2 XL has $h = 25$ heads [@raschkaBuildLargeLanguage2025, Exercise 4.2], so a grouped-query variant of it could
+only use $h_{\text{kv}} = 5$; for a prime number of heads only the two extremes remain.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks the two extremes directly from the formula for the group map. It is the formal content of
+the first two examples.
+
+::: {#exr-att-gqa-extremes}
+#### The extremes of the family
+
+Show that for $h_{\text{kv}} = h$ every query head has its own key-value head, and that for $h_{\text{kv}} = 1$ all query
+heads share one.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For $h_{\text{kv}} = h$, $\kappa(i) = \lceil i \rceil = i$, so $\kappa$ is the identity and distinct heads use distinct
+key and value projections. For $h_{\text{kv}} = 1$, $0 < i/h \le 1$ for $1 \le i \le h$, so $\kappa(i) = \lceil i/h
+\rceil = 1$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reads the architecture summary of SmolLM2-135M and prints its numbers of query and key-value heads,
+showing that it is neither of the two extremes.
+:::
+::::
+:::
+
+The definition claims that each key-value head serves exactly $h/h_{\text{kv}}$ consecutive query heads. The second
+exercise proves it. It is a short exercise on ceilings.
+
+::: {#exr-att-gqa-groups}
+#### The groups are equal blocks
+
+Let $r = h/h_{\text{kv}}$. Show that $\kappa(i) = j$ if and only if $(j - 1)r < i \le jr$, and deduce that each group has
+$r$ elements.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\kappa(i) = \lceil i/r \rceil$, and for an integer $j$, $\lceil y \rceil = j$ if and only if $j - 1 < y \le j$. With
+$y = i/r$ this is $(j - 1)r < i \le jr$. The integers in this interval are $(j-1)r + 1, \dots, jr$, which are $r$ in
+number, and the $h_{\text{kv}}$ intervals for $j = 1, \dots, h_{\text{kv}}$ cover $1, \dots, h_{\text{kv}} r = h$ without
+overlap.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: lists, for SmolLM2-135M, which key-value head each of the nine query heads reads.
+:::
+::::
+:::
+
+The third exercise generalises @exm-att-gqa-parameters. It asks for the parameter count of the layer as a function of
+the number of key-value heads.
+
+::: {#exr-att-gqa-parameter-count}
+#### Parameters as a function of $h_{\text{kv}}$
+
+Show that a grouped-query attention layer without biases has $2d^2(1 + h_{\text{kv}}/h)$ weights, and that going from
+multi-head attention to $h_{\text{kv}}$ key-value heads removes the fraction $\tfrac12(1 - h_{\text{kv}}/h)$ of them.
+Evaluate both for $h = 32$, $h_{\text{kv}} = 8$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The $h$ query projections hold $h \cdot d d_k = d^2$ weights and the output projection $h d_k \cdot d = d^2$. The
+$h_{\text{kv}}$ key projections hold $h_{\text{kv}} d d_k = d^2 h_{\text{kv}}/h$, and so do the value projections. The sum
+is $2d^2 + 2d^2 h_{\text{kv}}/h = 2d^2(1 + h_{\text{kv}}/h)$. Multi-head attention has $4d^2$, so the fraction removed is
+$(4d^2 - 2d^2(1 + h_{\text{kv}}/h))/4d^2 = \tfrac12(1 - h_{\text{kv}}/h)$. For $h = 32$, $h_{\text{kv}} = 8$ the layer has
+$2.5\,d^2$ weights and $37.5\%$ are removed.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds two small configurations that differ only in $h_{\text{kv}}$ and compares their
+reported attention parameter counts with $2d^2(1 + h_{\text{kv}}/h)$.
+:::
+::::
+:::
+
+The next exercise proves the property that @exm-att-gqa-mean-pool shows on numbers. It holds for any group size and any
+input.
+
+::: {#exr-att-gqa-pooled-keys}
+#### Pooled projections give pooled keys
+
+Let $\mathbf W^K_j = \frac{1}{r}\sum_{i : \kappa(i) = j} \mathbf W^K_{i, \text{MHA}}$ with $r = h/h_{\text{kv}}$. Show that
+the keys of the converted head are the mean of the keys of the original heads of its group, $\mathbf X\mathbf W^K_j =
+\frac1r\sum_{i:\kappa(i) = j}\mathbf X\mathbf W^K_{i, \text{MHA}}$, and that the same holds for each score $\mathbf q^\top
+\mathbf k$ with a fixed query $\mathbf q$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Matrix multiplication is linear in its right factor: $\mathbf X(\sum_i c_i \mathbf W_i) = \sum_i c_i\, \mathbf X
+\mathbf W_i$, with $c_i = 1/r$. The score of a fixed query $\mathbf q$ with the key $\mathbf k = \frac1r \sum_i \mathbf
+k_i$ of a position is $\mathbf q^\top \mathbf k = \frac1r \sum_i \mathbf q^\top \mathbf k_i$, again by linearity.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: converts a small multi-head configuration to two key-value heads by mean pooling and checks on
+one sentence that the converted keys equal the means of the original keys.
+:::
+::::
+:::
+
+Scores average, but attention weights do not. The fifth exercise asks for a general statement of what
+@exm-att-gqa-pool-softmax shows. The answer explains why converted models need uptraining.
+
+::: {#exr-att-gqa-softmax-not-linear}
+#### Pooling and the softmax
+
+Let $\mathbf s_1, \mathbf s_2 \in \mathbb R^m$ be two score vectors. Show that $\operatorname{softmax}(\tfrac12(\mathbf s_1
++ \mathbf s_2)) = \tfrac12(\operatorname{softmax}(\mathbf s_1) + \operatorname{softmax}(\mathbf s_2))$ holds when
+$\mathbf s_2 = \mathbf s_1 + c\mathbf 1$ for a constant $c$, and give an example with $m = 2$ where it fails.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The softmax is invariant under adding a constant to all entries: $e^{s_k + c}/\sum_l e^{s_l + c} = e^{s_k}/\sum_l
+e^{s_l}$. If $\mathbf s_2 = \mathbf s_1 + c\mathbf 1$, then $\tfrac12(\mathbf s_1 + \mathbf s_2) = \mathbf s_1 + \tfrac c2
+\mathbf 1$, and both sides equal $\operatorname{softmax}(\mathbf s_1)$. For $\mathbf s_1 = (0, 2)$, $\mathbf s_2 = (0, 4)$:
+the softmax of the mean $(0, 3)$ has second entry $e^3/(1 + e^3) = 0.953$, while the mean of the softmaxes has
+$\tfrac12(0.881 + 0.982) = 0.931$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads the attention weights of a mean-pooled converted model and of the original one on the
+same sentence and reports the largest difference between the weights, which is not zero before uptraining.
+:::
+::::
+:::
+
+When is the conversion exact? The sixth exercise identifies a case: if the heads of a group already agree, nothing is
+lost.
+
+::: {#exr-att-gqa-exact-conversion}
+#### When mean pooling is exact
+
+Suppose that in a causal multi-head layer the key projections of the heads in each group coincide, and so do their value
+projections. Show that the converted grouped-query layer, with the same query and output projections, computes the same
+function as the multi-head layer.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If $\mathbf W^K_{i, \text{MHA}} = \mathbf U_j$ for all $i$ with $\kappa(i) = j$, the mean of $r$ copies of $\mathbf U_j$ is
+$\mathbf U_j$, so $\mathbf W^K_j = \mathbf W^K_{i, \text{MHA}}$ for every head $i$ of group $j$; likewise for the values.
+Then each head $\mathbf H_i$ of the converted layer is computed from the same query, key and value matrices and the same
+mask as the original head $i$, so $\mathbf H_i$ is unchanged, and so is $\operatorname{Concat}(\mathbf H_1, \dots,
+\mathbf H_h)\mathbf W_O$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a multi-head configuration whose heads agree within groups, converts it and checks that
+the outputs of the two models on one sentence agree to rounding.
+:::
+::::
+:::
+
+Shazeer kept the parameter count fixed by widening the feed-forward layers. The seventh exercise asks for the widening
+in a decoder-only model, where each layer has one attention block and one feed-forward block.
+
+::: {#exr-att-gqa-widen-ffn}
+#### Widening the feed-forward layer
+
+In a decoder-only model, each layer has an attention block and a feed-forward block with two matrices $d \times
+d_{\text{ff}}$ and $d_{\text{ff}} \times d$. Show that replacing multi-head attention by $h_{\text{kv}}$ key-value heads
+and widening $d_{\text{ff}}$ by $\Delta = d(1 - h_{\text{kv}}/h)$ keeps the number of weights. Evaluate $\Delta$ for $d =
+1024$, $h = 8$, $h_{\text{kv}} = 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By @exr-att-gqa-parameter-count the attention block loses $4d^2 - 2d^2(1 + h_{\text{kv}}/h) = 2d^2(1 - h_{\text{kv}}/h)$
+weights. Widening $d_{\text{ff}}$ by $\Delta$ adds $2d\Delta$ weights, so the count is kept when $\Delta = d(1 -
+h_{\text{kv}}/h)$. For $d = 1024$, $h = 8$, $h_{\text{kv}} = 1$, $\Delta = 1024 \cdot 7/8 = 896$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds the two decoder configurations and checks that their reported parameter counts
+agree.
+:::
+::::
+:::
+
+Shazeer's encoder-decoder widened by $1344$, not by $896$. The eighth exercise explains the difference from the number of
+attention blocks per feed-forward block.
+
+::: {#exr-att-gqa-shazeer-widening}
+#### Why Shazeer widened by 1344
+
+An encoder layer has one attention block and one feed-forward block; a decoder layer has two attention blocks
+(self-attention and cross-attention) and one feed-forward block. Show that with equal numbers of encoder and decoder
+layers the equal-parameter widening for multi-query attention is $\tfrac32 d(1 - 1/h)$, and check it against Shazeer's
+$4096 \to 5440$ [@shazeerFastTransformerDecoding2019, Sec. 4.1].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $L$ encoder and $L$ decoder layers there are $3L$ attention blocks and $2L$ feed-forward blocks. Each attention block
+loses $2d^2(1 - 1/h)$ weights and each feed-forward block gains $2d\Delta$, so $3L \cdot 2d^2(1 - 1/h) = 2L \cdot
+2d\Delta$, that is $\Delta = \tfrac32 d(1 - 1/h)$. For $d = 1024$, $h = 8$: $\Delta = 1.5 \cdot 896 = 1344 = 5440 - 4096$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints $\tfrac32 d(1 - 1/h)$ for Shazeer's configuration next to $5440 - 4096$.
+:::
+::::
+:::
+
+Bishop notes that multi-head attention can be written as a sum over heads once the output projection is split into
+blocks [@bishop2024deeplearning, Sec. 12.1.6, Exercise 12.5]. The ninth exercise applies this to a group and shows what
+sharing values buys.
+
+::: {#exr-att-gqa-sum-over-heads}
+#### Grouped-query attention as a sum over groups
+
+Write $\mathbf W_O$ as $h$ row blocks $\mathbf W_O^{(i)} \in \mathbb R^{d_k \times d}$ and let $\mathbf A_i$ be the
+attention weights of head $i$. Show that $\operatorname{GQA}(\mathbf X) = \sum_{j=1}^{h_{\text{kv}}} \sum_{i : \kappa(i) =
+j} \mathbf A_i \mathbf V_j \mathbf W_O^{(i)}$ with $\mathbf V_j = \mathbf X\mathbf W^V_j$, so that each group computes its
+values once.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The product of a block row $(\mathbf H_1, \dots, \mathbf H_h)$ with a block column $(\mathbf W_O^{(1)}; \dots; \mathbf
+W_O^{(h)})$ is $\sum_i \mathbf H_i \mathbf W_O^{(i)}$. By the definition, $\mathbf H_i = \mathbf A_i \mathbf
+X\mathbf W^V_{\kappa(i)} = \mathbf A_i \mathbf V_{\kappa(i)}$. Grouping the terms of the sum by $j = \kappa(i)$ gives the
+formula; $\mathbf V_j$ does not depend on $i$ inside the group, so it is computed once for the $h/h_{\text{kv}}$ heads
+that use it.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the attention weights and value vectors of one SmolLM2-135M layer on a sentence and checks
+that the sum over groups reproduces the layer's output.
+:::
+::::
+:::
+
+The last exercise compares the families for different numbers of key-value heads. It shows that they are nested, so
+that a model with more key-value heads can always do what one with fewer can.
+
+::: {#exr-att-gqa-nested}
+#### The family is nested
+
+Fix $h$, $d$, $d_k$. Let $\mathcal F(h_{\text{kv}})$ be the set of functions $\mathbf X \mapsto \operatorname{GQA}(\mathbf
+X)$ obtained from all choices of projections. Show that if $h_{\text{kv}}$ divides $h'_{\text{kv}}$ (both dividing $h$),
+then $\mathcal F(h_{\text{kv}}) \subseteq \mathcal F(h'_{\text{kv}})$, and deduce that MQA $\subseteq$ GQA $\subseteq$ MHA.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $\kappa$ and $\kappa'$ be the group maps for $h_{\text{kv}}$ and $h'_{\text{kv}}$, with group sizes $r = h/h_{\text{kv}}$
+and $r' = h/h'_{\text{kv}}$; $r'$ divides $r$ because $r = r' \cdot h'_{\text{kv}}/h_{\text{kv}}$. Each group of $\kappa'$
+lies inside one group of $\kappa$: let $m = r/r'$ and $j = \lceil j'/m \rceil$, so that $m(j-1) < j' \le mj$, hence
+$m(j - 1) \le j' - 1$. If $\kappa'(i) = j'$, then $(j'-1)r' < i \le j'r'$ (@exr-att-gqa-groups), so $i/r \in ((j'-1)/m,
+j'/m] \subseteq (j - 1, j]$ and $\kappa(i) = j$. This holds for all $i$ in the group $j'$, which defines a map $\phi(j')
+= j$ with $\kappa = \phi \circ
+\kappa'$. Given projections $\mathbf W^K_j, \mathbf W^V_j$ for $h_{\text{kv}}$ heads, set $\mathbf W'^K_{j'} = \mathbf
+W^K_{\phi(j')}$ and $\mathbf W'^V_{j'} = \mathbf W^V_{\phi(j')}$, and keep the query and output projections. Then head
+$i$ of the new layer uses $\mathbf W^K_{\phi(\kappa'(i))} = \mathbf W^K_{\kappa(i)}$, the same as before, so the two layers
+are the same function. Since $1$ divides every $h_{\text{kv}}$ and every $h_{\text{kv}}$ divides $h$, the chain follows.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a two-head-group configuration, copies its key and value projections into a multi-head
+configuration as in the proof and checks that both give the same outputs on one sentence.
+:::
+::::
+:::
+::::
+
+## The cost of causal attention
+
+Bishop compares a self-attention layer with a fully connected map of the same inputs and outputs: the dot products cost
+$O(N^2 D)$ and the position-wise network that follows costs $O(N D^2)$, so either may dominate depending on the
+relative sizes of the sequence length and the width [@bishop2024deeplearning, Sec. 12.1.8]. Shazeer gives the same orders
+for the batched multi-head layer, together with the memory it touches [@shazeerFastTransformerDecoding2019, Sec. 2.3.1].
+Design choices such as the number of key-value heads or a window change constants and terms, not orders, so the theorem
+below counts exactly. A FLOP is one floating-point addition or multiplication; a product of a $p \times q$ and a $q \times
+r$ matrix takes $pqr$ multiply-adds, that is $2pqr$ FLOPs.
+
+:::: {.statement-box}
+::: {#thm-att-attention-cost}
+#### Cost of causal grouped-query attention
+
+Let a causal grouped-query attention layer (@def-att-grouped-query-attention) with $h d_k = d$ act on $\mathbf X \in
+\mathbb R^{n \times d}$, and count the FLOPs of its matrix products.
+
+1. The query, key, value and output projections take $4nd^2 + 4nd\,h_{\text{kv}} d_k$ FLOPs.
+2. The scores $\mathbf q_t^\top \mathbf k_s$ and the weighted sums of values, computed only for $s \le t$, take $2n(n+1)d$
+   FLOPs, whatever $h_{\text{kv}}$; computed for all $n^2$ pairs and then masked, they take $4n^2 d$.
+3. Scaling, masking and the softmax take at most four operations per kept score, at most $2hn(n+1)$ in all, which is
+   the fraction $1/d_k$ of the count in item 2.
+
+For multi-head attention the products take $F = 8nd^2 + 2n(n+1)d$ FLOPs. The layer stores $2d^2 + 2d\,h_{\text{kv}} d_k$
+weights; its activations are the queries and head outputs ($nd$ values each), the keys and values ($2n h_{\text{kv}}
+d_k$), and, if they are kept, the attention weights ($h\,n(n+1)/2$ nonzero values, $hn^2$ stored densely).
+:::
+
+::::
+
+*Proof.* The queries $\mathbf X\mathbf W^Q_i$ of all heads form one $n \times d$ by $d \times h d_k$ product, $2nd \cdot
+h d_k = 2nd^2$ FLOPs. The keys of the $h_{\text{kv}}$ key-value heads form an $n \times d$ by $d \times h_{\text{kv}}d_k$
+product, $2nd\,h_{\text{kv}}d_k$ FLOPs, and the values the same. The output projection multiplies $n \times hd_k$ by $hd_k
+\times d$, $2nd^2$ FLOPs. Together this is $4nd^2 + 4nd\,h_{\text{kv}}d_k$, item 1.
+
+For item 2 fix a query head $i$. Row $t$ of its score matrix has the entries $s = 1, \dots, t$ that the mask keeps, each a
+dot product of length $d_k$, so $t\,d_k$ multiply-adds; summing over $t$ gives $d_k \sum_{t=1}^n t = d_k\,n(n+1)/2$
+multiply-adds, that is $n(n+1)d_k$ FLOPs. The output row $t$ of the head is $\sum_{s \le t} a_{ts} \mathbf v_s$, $d_k$
+components of $t$ multiply-adds each, again $n(n+1)d_k$ FLOPs in all. The key and value vectors that a head reads do not
+change these counts, so they do not depend on $h_{\text{kv}}$. Over the $h$ heads the total is $2h\,n(n+1)d_k = 2n(n+1)d$.
+Computing all $n^2$ entries instead gives $2n^2 d_k$ FLOPs per product per head, $4n^2 d$ in all.
+
+For item 3, a row of $t$ kept scores is scaled ($t$ multiplications), exponentiated ($t$ operations), summed ($t - 1$
+additions) and normalised ($t$ divisions), at most $4t$ operations, and the masked entries are simply not computed.
+Summing over rows and heads gives at most $4h\,n(n+1)/2 = 2hn(n+1)$, and $2hn(n+1)/(2n(n+1)d) = h/d = 1/d_k$. With
+$h_{\text{kv}} d_k = d$ the products of items 1 and 2 add up to $8nd^2 + 2n(n+1)d$.
+
+The weights are $d \cdot hd_k = d^2$ for the queries, $hd_k \cdot d = d^2$ for the output and $d\,h_{\text{kv}}d_k$ each for
+keys and values. The activation counts are the sizes of the matrices $\mathbf X\mathbf W^Q_i$ ($h$ of size $n \times
+d_k$), $\mathbf X\mathbf W^K_j$ and $\mathbf X\mathbf W^V_j$ ($h_{\text{kv}}$ each), $\mathbf H_i$ ($h$ of size $n \times
+d_k$) and the $h$ weight matrices, whose row $t$ has $t$ nonzero entries. $\square$
+
+The count in item 2 makes precise the statement of Fundamentals of Machine Learning that self-attention is $O(n^2 d)$,
+and item 1 the $O(nd^2)$ of the projections. Two consequences are worth stating at once. Sharing keys and values saves
+projection FLOPs and memory, but not a single score FLOP. And for multi-head attention the quadratic term overtakes the
+projections, $2n(n+1)d > 8nd^2$, exactly when $n + 1 > 4d$.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example evaluates the formula on a configuration small enough to multiply out by hand. It also shows the
+relative size of the two terms when $n$ is much smaller than $d$.
+
+::: {#exm-att-cost-tiny}
+#### A tiny layer
+
+For $n = 4$, $d = 8$, $h = 2$ and multi-head attention, the projections take $8 \cdot 4 \cdot 64 = 2048$ FLOPs and the
+causal scores and sums $2 \cdot 4 \cdot 5 \cdot 8 = 320$, in all $F = 2368$. The softmax adds at most $2 \cdot 2 \cdot 4
+\cdot 5 = 80$ operations, $1/d_k = 1/4$ of $320$.
+:::
+
+Bishop's comparison is with a fully connected map from the $nd$ inputs to the $nd$ outputs. The second example makes
+his remark quantitative for a real configuration.
+
+::: {#exm-att-cost-fully-connected}
+#### Against a fully connected layer
+
+A fully connected map from $\mathbb R^{nd}$ to $\mathbb R^{nd}$ has $(nd)^2$ weights and costs $2(nd)^2$ FLOPs
+[@bishop2024deeplearning, Sec. 12.1.8]. For GPT-2 small, $n = 1024$ and $d = 768$
+[@raschkaBuildLargeLanguage2025, Sec. 4.1], this is $nd = 786\,432$ and $(nd)^2 \approx 6.2 \times 10^{11}$ weights,
+against $4d^2 = 2\,359\,296$ for the attention layer: sharing the projections across positions divides the parameter
+count by about $2.6 \times 10^5$.
+:::
+
+The third example applies the theorem to GPT-2 small at its full context. It is the configuration that the reader can
+recompute from Raschka's code.
+
+::: {#exm-att-cost-gpt2}
+#### One layer of GPT-2 small
+
+With $n = 1024$, $d = 768$, $h = 12$ [@raschkaBuildLargeLanguage2025, Sec. 4.1], the projections take $8 \cdot 1024
+\cdot 768^2 = 4.83 \times 10^9$ FLOPs and the causal scores and sums $2 \cdot 1024 \cdot 1025 \cdot 768 = 1.61 \times
+10^9$, so $F = 6.44 \times 10^9$ per layer and $7.73 \times 10^{10}$ for the $12$ layers, per sequence. Since $n + 1 =
+1025 < 4d = 3072$, the projections dominate.
+:::
+
+A kernel that computes the whole score matrix and then masks it does twice the necessary work in the limit. The fourth
+example quantifies the waste.
+
+::: {#exm-att-cost-full-vs-causal}
+#### Computing the masked half
+
+The full product costs $4n^2 d$ and the causal one $2n(n+1)d$, a ratio $2n/(n + 1)$. For GPT-2 small this is $2048/1025
+= 1.998$: computing and then discarding the upper triangle doubles the score FLOPs, $3.22 \times 10^9$ instead of $1.61
+\times 10^9$ per layer.
+:::
+
+The crossover $n + 1 = 4d$ separates short from long contexts. The fifth example places two configurations on either
+side of it.
+
+::: {#exm-att-cost-crossover}
+#### Short and long contexts
+
+For GPT-2 small the scores would take over only from $n = 3072$, three times its context, so its attention layers are
+dominated by the
+projections. A width $d = 4096$ with a context of $n = 32\,768$ positions, an order of magnitude common in current
+decoders, gives a ratio of quadratic to linear terms of $(n + 1)/4d = 32\,769/16\,384 = 2.0$: the scores already cost
+twice the projections.
+:::
+
+The memory of the attention weights is the second quadratic cost. The sixth example shows why long contexts cannot store
+it densely.
+
+::: {#exm-att-cost-score-memory}
+#### Storing the attention weights
+
+GPT-2 small stores $hn^2 = 12 \cdot 1024^2 = 1.26 \times 10^7$ weight values per layer and sequence if they are kept
+densely, $25$ MB at two bytes per value and $302$ MB over the $12$ layers, against $nd = 7.9 \times 10^5$ values for the
+layer's input. With $h = 32$ and $n = 32\,768$ one layer's weights would take $32 \cdot 32\,768^2 \cdot 2 = 6.9 \times
+10^{10}$ bytes. Kernels that never materialise this matrix are the subject of the hardware chapter.
+:::
+
+A transformer layer also has a feed-forward block. The seventh example puts the attention count in the context of the
+whole layer, with the common choice $d_{\text{ff}} = 4d$.
+
+::: {#exm-att-cost-with-ffn}
+#### The share of attention in a layer
+
+A feed-forward block with matrices $d \times 4d$ and $4d \times d$ costs $2 \cdot 2 \cdot n d \cdot 4d = 16nd^2$ FLOPs, so
+the layer costs $24nd^2 + 2n(n+1)d$ and the quadratic term is the fraction $(n + 1)/(12d + n + 1)$. For GPT-2 small at
+$n = 1024$ it is $1025/10\,241 = 10\%$; it reaches one half only at $n + 1 = 12d = 9216$.
+:::
+
+Shazeer's analysis assumes $n \le d$, the regime of his experiments, and concludes that the batched layer takes
+$\Theta(bnd^2)$ operations for a batch of $b$ sequences. The theorem gives the constants of that statement.
+
+::: {#exm-att-cost-shazeer-regime}
+#### Shazeer's regime $n \le d$
+
+If $n \le d$, then $2n(n+1)d \le 2n(d+1)d \le 4nd^2$, so $8nd^2 \le F \le 12nd^2$ per sequence, and a batch of $B$
+sequences costs between $8Bnd^2$ and $12Bnd^2$: this is the $\Theta(bnd^2)$ of
+[@shazeerFastTransformerDecoding2019, Sec. 2.3.1], with the scores never more than a third of the total.
+:::
+
+Grouped-query attention reduces the projection term only. The ninth example measures the saving on the running example.
+The score arithmetic stays the same.
+
+::: {#exm-att-cost-gqa-saving}
+#### The saving of SmolLM2-135M
+
+With $d = 576$ and $h_{\text{kv}}d_k = 3 \cdot 64 = 192$, the projections cost $4 \cdot 576^2 + 4 \cdot 576 \cdot 192 =
+1\,769\,472$ FLOPs per token, against $8 \cdot 576^2 = 2\,654\,208$ with nine key-value heads, a third less. The scores
+and sums cost $2(n+1) \cdot 576$ per token in both cases.
+:::
+
+The last example adds up a whole model at its full context. It shows that for a narrow model at long context the
+quadratic term is most of the attention cost.
+
+::: {#exm-att-cost-smollm-full}
+#### All attention layers of SmolLM2-135M at $n = 8192$
+
+One layer takes $4 \cdot 8192 \cdot 576^2 + 4 \cdot 8192 \cdot 576 \cdot 192 + 2 \cdot 8192 \cdot 8193 \cdot 576 = 9.18
+\times 10^{10}$ FLOPs, and the $30$ layers $2.75 \times 10^{12}$. The scores and sums are $84\%$ of it, since $n = 8192$ is
+far above the crossover, which for this layer is at $n + 1 = 2(d + h_{\text{kv}}d_k) = 1536$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise is a direct evaluation of the theorem. It fixes the order of magnitude of one attention layer of a
+mid-sized model.
+
+::: {#exr-att-cost-evaluate}
+#### One layer at $n = d = 2048$
+
+Compute $F$ for multi-head attention with $n = d = 2048$, and the share of the scores and sums in it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$8nd^2 = 8 \cdot 2^{33} = 6.87 \times 10^{10}$ and $2n(n+1)d = 2 \cdot 2048 \cdot 2049 \cdot 2048 = 1.72 \times 10^{10}$,
+so $F = 8.59 \times 10^{10}$, of which the scores and sums are $(n + 1)/(4d + n + 1) = 2049/10\,241 = 20\%$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: asks the FLOP accounting of a configuration with $n = d = 2048$ for the attention FLOPs of one layer
+and compares them with $8nd^2 + 2n(n+1)d$.
+:::
+::::
+:::
+
+The second exercise isolates the counting step of the proof. It is the arithmetic behind every quadratic term in this
+section.
+
+::: {#exr-att-cost-causal-entries}
+#### Counting the causal entries
+
+Show that the causal mask keeps $n(n+1)/2$ of the $n^2$ entries of a score matrix, and that the fraction kept tends to
+$\tfrac12$ as $n \to \infty$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Row $t$ keeps the entries $s = 1, \dots, t$, so the total is $\sum_{t=1}^n t$. Writing the sum forwards and backwards,
+$2\sum_{t=1}^n t = \sum_{t=1}^n (t + (n + 1 - t)) = n(n + 1)$. The fraction is $n(n+1)/2n^2 = (n + 1)/2n$, which tends to
+$\tfrac12$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the attention weights of SmolLM2-135M on a sentence of $n$ tokens and counts the nonzero
+entries of one head, which should be $n(n+1)/2$.
+:::
+::::
+:::
+
+The crossover between the two terms is stated after the proof without detail. The third exercise asks for it, for
+multi-head and for grouped-query attention.
+
+::: {#exr-att-cost-crossover}
+#### Where the scores take over
+
+Show that in multi-head attention the scores and sums cost more than the projections if and only if $n + 1 > 4d$, and that
+with $h_{\text{kv}}$ key-value heads the condition becomes $n + 1 > 2d(1 + h_{\text{kv}}/h)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With $h_{\text{kv}} d_k = d h_{\text{kv}}/h$ the projections cost $4nd^2(1 + h_{\text{kv}}/h)$. The inequality $2n(n+1)d >
+4nd^2(1 + h_{\text{kv}}/h)$ is equivalent, after division by $2nd > 0$, to $n + 1 > 2d(1 + h_{\text{kv}}/h)$. For
+$h_{\text{kv}} = h$ this is $n + 1 > 4d$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: tabulates projection and score FLOPs of SmolLM2-135M for $n$ around $1536$ and shows the change of
+sign.
+:::
+::::
+:::
+
+The fourth exercise quantifies what grouped-query attention saves in arithmetic. The answer is a fixed share of the
+projections and nothing of the scores.
+
+::: {#exr-att-cost-gqa-saving}
+#### The arithmetic saving of sharing
+
+Show that going from multi-head attention to $h_{\text{kv}}$ key-value heads removes $4nd^2(1 - h_{\text{kv}}/h)$ FLOPs,
+which is the fraction $\tfrac12(1 - h_{\text{kv}}/h)$ of the projection FLOPs and none of the score FLOPs. Evaluate the
+saving as a fraction of $F$ for $d = 4096$, $h = 32$, $h_{\text{kv}} = 8$, $n = 4096$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The key and value projections cost $4nd\,h_{\text{kv}}d_k = 4nd^2 h_{\text{kv}}/h$ instead of $4nd^2$, a difference of
+$4nd^2(1 - h_{\text{kv}}/h)$, which divided by $8nd^2$ is $\tfrac12(1 - h_{\text{kv}}/h)$. Item 2 of the theorem does not
+depend on $h_{\text{kv}}$. For the numbers, the saving is $4nd^2 \cdot \tfrac34 = 3nd^2$ and $F = 8nd^2 + 2n(n+1)d$, so the
+fraction is $3d/(8d + 2(n+1)) = 12\,288/40\,962 = 30\%$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: compares the reported attention FLOPs of two configurations that differ only in $h_{\text{kv}}$.
+:::
+::::
+:::
+
+Doubling the context does not simply double or quadruple the cost. The fifth exercise finds the factor. The factor
+depends on the ratio of $n$ to $d$.
+
+::: {#exr-att-cost-doubling}
+#### Doubling the context
+
+Show that for multi-head attention $F(2n)/F(n) = 2(4d + 2n + 1)/(4d + n + 1)$, that this ratio lies in $(2, 4)$ for $n \ge 1$
+and tends to $4$ as $n/d \to \infty$. Evaluate it for $d = n = 4096$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$F(n) = 2nd(4d + n + 1)$ and $F(2n) = 4nd(4d + 2n + 1)$, whose quotient is the stated one. Since $4d + 2n + 1 > 4d + n + 1$
+the ratio exceeds $2$, and since $2(4d + 2n + 1) < 4(4d + n + 1)$, which is $8d + 4n + 2 < 16d + 4n + 4$, it is below
+$4$. Dividing numerator and denominator by $n$ shows the limit $4$ when $d/n \to 0$. For $d = n = 4096$, $2 \cdot
+24\,577/20\,481 = 2.40$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reports the attention FLOPs of one configuration at $n$ and $2n$ and their ratio.
+:::
+::::
+:::
+
+The sixth exercise compares two activation memories of the theorem. It shows from which length the attention weights
+outweigh the keys and values that produce them.
+
+::: {#exr-att-cost-memory-ratio}
+#### Weights against keys and values
+
+Show that dense attention weights take $hn/(2h_{\text{kv}}d_k)$ times the memory of the keys and values of a layer, and
+that for multi-head attention they take more as soon as $n > 2d_k$. Evaluate the ratio for GPT-2 small at $n = 1024$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By the theorem, the dense weights take $hn^2$ values and the keys and values $2nh_{\text{kv}}d_k$; the quotient is $hn/(2
+h_{\text{kv}}d_k)$, and for $h_{\text{kv}} = h$ it is $n/2d_k$, larger than one if and only if $n > 2d_k$. For GPT-2 small,
+$d_k = 64$, so the ratio is $1024/128 = 8$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reports the activation memory of one GPT-2 small layer at $n = 1024$ split into keys, values and
+attention weights.
+:::
+::::
+:::
+
+The theorem bounds the softmax by $1/d_k$ of the score arithmetic. The seventh exercise asks for the same comparison in
+the form usually quoted, an order of magnitude.
+
+::: {#exr-att-cost-softmax}
+#### The softmax is a small term
+
+Show that the total count of the layer, products and softmax, is at most $(1 + 1/d_k)$ times the products, and that for
+$d_k \ge 64$ the softmax adds less than $1.6\%$ to the score arithmetic.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By item 3 the softmax takes at most $1/d_k$ of item 2, which is at most $1/d_k$ of the total of items 1 and 2. So the
+total is at most $(1 + 1/d_k)$ times the products. For $d_k \ge 64$, $1/d_k \le 1/64 = 1.5625\% < 1.6\%$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reports whether the FLOP accounting counts the softmax, and its share for SmolLM2-135M.
+:::
+::::
+:::
+
+Orders of magnitude hide constants; the eighth exercise makes them explicit. It turns the theorem into a two-sided bound
+valid for every number of key-value heads.
+
+::: {#exr-att-cost-theta}
+#### Explicit constants
+
+Show that for every $h_{\text{kv}}$ the product count $F_{\text{GQA}} = 4nd^2 + 4nd\,h_{\text{kv}}d_k + 2n(n+1)d$
+satisfies $2(nd^2 + n^2 d) \le F_{\text{GQA}} \le 10(nd^2 + n^2 d)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Lower bound: dropping the nonnegative key-value term and using $n + 1 > n$, $F_{\text{GQA}} \ge 4nd^2 + 2n^2 d \ge 2nd^2 +
+2n^2 d$. Upper bound: $h_{\text{kv}}d_k \le hd_k = d$, so $F_{\text{GQA}} \le 8nd^2 + 2n^2 d + 2nd$, and $2nd \le 2nd^2$
+because $d \ge 1$; hence $F_{\text{GQA}} \le 10nd^2 + 2n^2 d \le 10(nd^2 + n^2 d)$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: evaluates $F_{\text{GQA}}/(nd^2 + n^2 d)$ over a grid of configurations and prints its smallest and
+largest values.
+:::
+::::
+:::
+
+Shazeer explains the speed of a batched layer by the ratio of memory accessed to arithmetic
+[@shazeerFastTransformerDecoding2019, Sec. 2.3.1]. The ninth exercise derives his ratio from the counts of the theorem.
+
+::: {#exr-att-cost-intensity}
+#### Memory traffic per FLOP
+
+For a batch of $B$ sequences under multi-head attention with $n \le d$, take the memory accessed to be the inputs, queries,
+keys, values, head outputs and layer outputs ($6Bnd$ values), the dense attention weights ($Bhn^2$) and the four projection
+matrices ($4d^2$). Show that the ratio of memory accessed to FLOPs is $O(1/d_k + 1/(Bn))$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The FLOPs are at least $8Bnd^2$ (@exm-att-cost-shazeer-regime). The ratio is therefore at most
+$$
+\frac{6Bnd + Bhn^2 + 4d^2}{8Bnd^2} = \frac{3}{4d} + \frac{hn}{8d^2} + \frac{1}{2Bn}.
+$$
+Since $d = hd_k \ge d_k$, the first term is at most $3/(4d_k)$. Since $n \le d$, $hn/d^2 \le h/d = 1/d_k$. So the ratio is at
+most $\tfrac78 \cdot \tfrac{1}{d_k} + \tfrac{1}{2Bn} = O(1/d_k + 1/(Bn))$, Shazeer's $O(\tfrac1k + \tfrac1{bn})$ with $k
+= d_k$, $b = B$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reports the memory and FLOP accounting of a GPT-2 small layer for batch sizes $1$ to $64$ and
+prints their ratio.
+:::
+::::
+:::
+
+Training runs the layer backwards as well. The last exercise proves the usual rule that the backward pass of a matrix
+product costs twice its forward pass, and applies it to the theorem.
+
+::: {#exr-att-cost-training}
+#### Forward and backward
+
+For $\mathbf Y = \mathbf A\mathbf B$ with $\mathbf A \in \mathbb R^{p \times q}$, $\mathbf B \in \mathbb R^{q \times r}$ and
+a loss $L$, show that $\partial L/\partial \mathbf A = \mathbf G\mathbf B^\top$ and $\partial L/\partial \mathbf B =
+\mathbf A^\top \mathbf G$ with $\mathbf G = \partial L/\partial \mathbf Y$, that each costs $2pqr$ FLOPs, and deduce that a
+training step costs about $3F$ for the products of one layer. Evaluate it for one layer of GPT-2 small at $n = 1024$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$Y_{ab} = \sum_c A_{ac}B_{cb}$, so $\partial Y_{ab}/\partial A_{ac} = B_{cb}$ and, by the chain rule, $\partial L/\partial
+A_{ac} = \sum_b G_{ab}B_{cb} = (\mathbf G\mathbf B^\top)_{ac}$; symmetrically $\partial L/\partial B_{cb} = \sum_a A_{ac}
+G_{ab} = (\mathbf A^\top \mathbf G)_{cb}$. The first is a $p \times r$ by $r \times q$ product and the second a $q \times p$
+by $p \times r$ product, each $pqr$ multiply-adds, $2pqr$ FLOPs. So the backward pass of a product whose two factors both
+need gradients costs twice the forward pass; in a stack of layers this holds for every product of the layer, including the
+masked score products, where the masked entries are zero in $\mathbf G$ and need not be computed. Forward and backward
+together cost $3F$, up to the lower-order softmax terms. For GPT-2 small, $3 \cdot 6.44 \times 10^9 = 1.93 \times 10^{10}$
+FLOPs per layer and sequence.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reports the forward and training FLOPs of one GPT-2 small layer at $n = 1024$ and their ratio.
+:::
+::::
+:::
+::::
+
+## The size of the key-value cache
+
+A decoder generates one token at a time, and each new position attends over all the earlier ones. Shazeer locates the
+bottleneck of this incremental mode in memory, not arithmetic: at every step the keys and values of all earlier
+positions must be loaded again, and "reducing the size of the K and V tensors" is what multi-query attention is for
+[@shazeerFastTransformerDecoding2019, Secs. 2.4.1 and 3.1]. The proposition below shows first why it suffices to keep the
+keys and values of earlier positions, the store that is called the **key-value cache**, and then counts its bytes. How the
+cache is filled, read and managed during decoding is the subject of the chapter on inference and decoding; here only its
+size matters. Ainslie et al. state the reduction in item 3 for multi-query attention, a factor equal to the number of
+heads [@ainslieGQATrainingGeneralized2023, Sec. 2.2].
+
+:::: {.statement-box}
+::: {#prp-att-kv-cache-size}
+#### Size of the key-value cache
+
+Consider a decoder of $D$ layers whose attention is causal grouped-query attention (@def-att-grouped-query-attention) and
+whose other operations act on each position separately. Let it process $B$ sequences of $n$ positions, with every stored
+value taking $b_{\text{val}}$ bytes.
+
+1. In every layer, the output at position $t$ depends on the positions $s < t$ only through their keys and values in that
+   layer; their queries are not used.
+2. Keeping the keys and values of every position, layer and sequence takes
+   $$
+   M_{\text{KV}} = 2\,B\,D\,n\,h_{\text{kv}}\,d_k\,b_{\text{val}} \ \text{bytes}, \qquad\text{that is } 2D h_{\text{kv}} d_k b_{\text{val}}
+   \text{ bytes per token}.
+   $$
+3. For fixed $h$ and $d_k$, multi-head attention needs $h/h_{\text{kv}}$ times the cache of grouped-query attention, and
+   multi-query attention reduces the multi-head cache by the factor $h$.
+:::
+
+::::
+
+*Proof.* Fix a layer and a query head $i$. Row $t$ of its output is $\sum_{s \le t} a_{ts}\mathbf v_s$, where $\mathbf v_s$ is
+row $s$ of $\mathbf X\mathbf W^V_{\kappa(i)}$ and the weights $a_{ts}$ are the softmax over $s \le t$ of $\mathbf q_t^\top
+\mathbf k_s/\sqrt{d_k}$, because the mask removes $s > t$. The only query used is $\mathbf q_t$, computed from row $t$ of
+the layer's input; the earlier positions enter through $\mathbf k_s$ and $\mathbf v_s$ alone. The concatenation and the
+output projection act row by row, and so, by hypothesis, do the residual connection, the normalisation and the
+feed-forward block. Hence the output of the layer at position $t$ is a function of its input at position $t$ and of the
+keys and values of the positions $s \le t$, which is item 1. Applying this layer by layer, the output of the whole decoder at
+position $t$ can be computed from the token at $t$ and the stored keys and values of the earlier positions in every layer.
+
+For item 2, a layer produces at each position $h_{\text{kv}}$ key vectors and $h_{\text{kv}}$ value vectors of dimension
+$d_k$, one per key-value head: the $h/h_{\text{kv}}$ query heads of a group read the same vectors, which are stored once.
+That is $2h_{\text{kv}}d_k$ values per position and layer, so $2Dh_{\text{kv}}d_k$ per position, $2BDnh_{\text{kv}}d_k$ for
+$B$ sequences of $n$ positions, and $b_{\text{val}}$ times as many bytes. Item 3 follows by dividing $2BDnhd_kb_{\text{val}}$ by $2BDnh_{\text{kv}}
+d_kb_{\text{val}}$, which gives $h/h_{\text{kv}}$, and $h$ for $h_{\text{kv}} = 1$. $\square$
+
+For multi-head attention $h_{\text{kv}}d_k = d$ and the formula reads $M_{\text{KV}} = 2BDndb_{\text{val}}$: two vectors of the model's
+width per token and layer. The cache is linear in every factor, so the batch size and the context length trade against
+each other at fixed memory, and so do the number of key-value heads and the precision.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example evaluates the formula on numbers small enough to check every factor. Each factor of the product has a
+direct meaning.
+
+::: {#exm-att-kv-tiny}
+#### A small cache
+
+With $B = 1$ sequence, $D = 2$ layers, $n = 10$ positions, $h_{\text{kv}} = 2$, $d_k = 4$ and $b_{\text{val}} = 2$ bytes, the cache holds
+$2 \cdot 1 \cdot 2 \cdot 10 \cdot 2 \cdot 4 = 320$ values: $10$ positions times $2$ layers times two vectors of $8$ values. It
+takes $640$ bytes.
+:::
+
+GPT-2 small uses multi-head attention, so its cache is two width-$d$ vectors per token and layer. The second example sizes
+it at its full context.
+
+::: {#exm-att-kv-gpt2}
+#### The cache of GPT-2 small
+
+With $D = 12$, $d = 768$ and $n = 1024$ [@raschkaBuildLargeLanguage2025, Sec. 4.1], and two bytes per value, one token
+takes $2 \cdot 12 \cdot 768 \cdot 2 = 36\,864$ bytes and a full sequence $37\,748\,736$ bytes, $36$ MiB. A batch of $64$
+sequences needs $2.25$ GiB, fourteen times the $0.17$ GB that the $8.5 \times 10^7$ weights of its twelve blocks take at
+two bytes per value.
+:::
+
+The running example uses three key-value heads. The third example computes its cache and what it would be with nine.
+
+::: {#exm-att-kv-smollm}
+#### The cache of SmolLM2-135M
+
+With $D = 30$, $h_{\text{kv}} = 3$, $d_k = 64$ and bfloat16 values ($b_{\text{val}} = 2$), one token takes $2 \cdot 30 \cdot 3 \cdot 64
+\cdot 2 = 23\,040$ bytes and a full context of $8192$ positions $188\,743\,680$ bytes, $180$ MiB. With nine key-value heads it
+would take $540$ MiB.
+:::
+
+The fourth example reads item 3 on the running example. It separates the reduction of the cache from that of the
+arithmetic.
+
+::: {#exm-att-kv-smollm-ratio}
+#### The factor three
+
+For SmolLM2-135M, $h/h_{\text{kv}} = 9/3 = 3$: the cache is a third of the multi-head cache. The projection arithmetic
+shrinks only by a third (@exm-att-cost-gqa-saving), and the score arithmetic not at all
+(@thm-att-attention-cost); grouped-query attention is above all a memory saving.
+:::
+
+Shazeer's decoder used multi-query attention with eight heads of dimension $128$. The fifth example relates the factor of
+item 3 to his measured speed-up.
+
+::: {#exm-att-kv-shazeer}
+#### Shazeer's decoder
+
+The decoder self-attention of Shazeer's model has $D = 6$ layers, $h = 8$ and $d_k = 128$
+[@shazeerFastTransformerDecoding2019, Sec. 4.1], so a token adds $2 \cdot 6 \cdot 8 \cdot 128 = 12\,288$ values to the
+multi-head cache and $1536$ to the multi-query cache, eight times fewer. The measured decoder time per token fell from
+$46\,\mu$s to $3.8\,\mu$s [@shazeerFastTransformerDecoding2019, Table 2], a factor of $12$: the cache size is not the
+only thing that changed, but it is the one the proposition explains.
+:::
+
+Current decoders combine many layers, grouped-query attention and long contexts. The sixth example uses a hypothetical
+configuration of that order of magnitude.
+
+::: {#exm-att-kv-long-context}
+#### A long context
+
+A model with $D = 32$, $h = 32$, $d_k = 128$, $h_{\text{kv}} = 8$, two bytes per value and $n = 32\,768$ needs
+$2 \cdot 32 \cdot 32\,768 \cdot 8 \cdot 128 \cdot 2 = 4\,294\,967\,296$ bytes, $4$ GiB, for one sequence. With multi-head
+attention it would need $16$ GiB.
+:::
+
+Serving many sequences at once multiplies the cache by $B$. The seventh example shows that for long contexts this quickly
+exceeds the memory of one accelerator.
+
+::: {#exm-att-kv-batch}
+#### A batch of long sequences
+
+With $B = 16$ sequences, the model of @exm-att-kv-long-context needs $64$ GiB of cache with grouped-query attention and
+$256$ GiB with multi-head attention. On an accelerator with $80$ GB of memory the first fits beside the weights only for a
+model of modest size, and the second does not fit at all.
+:::
+
+Ainslie et al. remark that the cache scales with the model width while the parameters scale with its square
+[@ainslieGQATrainingGeneralized2023, Sec. 2.2]. The eighth example compares the two for the hypothetical model.
+
+::: {#exm-att-kv-vs-weights}
+#### Cache against weights
+
+Suppose the weights of the model of @exm-att-kv-long-context take $14$ GB. One token adds $2 \cdot 32 \cdot 8 \cdot 128 \cdot 2
+= 131\,072$ bytes to the cache, so the cache equals the weights at $Bn = 1.4 \times 10^{10}/131\,072 \approx 1.07 \times 10^5$
+tokens, for example $B = 4$ sequences of $26\,700$ tokens. With multi-head attention this would happen four times sooner.
+:::
+
+The number of bytes per value is the last factor of the formula. Storing keys and values in eight bits, a quantization
+treated in its own chapter, halves the cache.
+
+::: {#exm-att-kv-precision}
+#### Precision
+
+With $b_{\text{val}} = 1$ the model of @exm-att-kv-long-context needs $2$ GiB per sequence of $32\,768$ tokens. Halving the precision and
+going from multi-head to $h_{\text{kv}} = 8$ multiply: together they divide the multi-head bfloat16 cache by $2 \cdot 4 = 8$.
+:::
+
+The last example inverts the formula. Given a memory budget and a workload, it finds the largest admissible number of
+key-value heads.
+
+::: {#exm-att-kv-budget}
+#### Choosing $h_{\text{kv}}$ from a budget
+
+For $D = 32$, $d_k = 128$, $b_{\text{val}} = 2$, $B = 8$ sequences of $n = 8192$ tokens, each key-value head costs $2 \cdot 8 \cdot 32
+\cdot 8192 \cdot 128 \cdot 2 = 2^{30}$ bytes, $1$ GiB. With $12$ GiB available for the cache, $h_{\text{kv}} \le 12$, and
+since $h_{\text{kv}}$ must divide $h = 32$, the largest choice is $h_{\text{kv}} = 8$, using $8$ GiB.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise applies the formula to a new configuration. It also asks for the per-token figure, which is the number
+to remember about a model.
+
+::: {#exr-att-kv-evaluate}
+#### A cache to compute
+
+Compute the per-token cache and the cache of one sequence of $4096$ tokens for $D = 24$, $h = 16$, $h_{\text{kv}} = 4$,
+$d_k = 64$, $b_{\text{val}} = 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Per token, $2 \cdot 24 \cdot 4 \cdot 64 \cdot 2 = 24\,576$ bytes, $24$ KiB. For $4096$ tokens, $24\,576 \cdot 4096 =
+100\,663\,296$ bytes, $96$ MiB.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #23: reports the key-value cache size of this configuration at $4096$ tokens.
+:::
+::::
+:::
+
+Item 3 is a quotient of two instances of item 2. The second exercise asks for it in a form that also covers models with
+different head dimensions.
+
+::: {#exr-att-kv-ratio}
+#### The reduction factor
+
+Show that for two models with the same $B$, $D$, $n$ and $b_{\text{val}}$ the ratio of their caches is $h_{\text{kv}}d_k/(h'_{\text{kv}}
+d'_k)$, and deduce item 3 of the proposition.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By item 2 the caches are $2BDnh_{\text{kv}}d_kb_{\text{val}}$ and $2BDnh'_{\text{kv}}d'_kb$; the common factors cancel. With $d'_k = d_k$,
+$h_{\text{kv}} = h$ (multi-head) and $h'_{\text{kv}}$ the grouped-query value, the ratio is $h/h'_{\text{kv}}$, and $h$ for
+$h'_{\text{kv}} = 1$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #23: compares the cache sizes reported for SmolLM2-135M and for a configuration that differs only
+in having nine key-value heads.
+:::
+::::
+:::
+
+The third exercise asks for the first item of the proposition on a single head, by computing. It makes concrete why the
+queries of earlier positions are not kept.
+
+::: {#exr-att-kv-no-queries}
+#### Earlier queries are never read
+
+For one head of a causal layer, write row $t$ of the output explicitly and list which rows of $\mathbf Q$, $\mathbf K$,
+$\mathbf V$ it reads. Deduce that appending a position $n + 1$ to a sequence changes no output row $t \le n$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Row $t$ is $\sum_{s=1}^t a_{ts}\mathbf v_s$ with $a_{ts} = \exp(\mathbf q_t^\top\mathbf k_s/\sqrt{d_k})/\sum_{s'=1}^t
+\exp(\mathbf q_t^\top\mathbf k_{s'}/\sqrt{d_k})$. It reads row $t$ of $\mathbf Q$ and rows $1, \dots, t$ of $\mathbf K$ and
+$\mathbf V$. A new position $n + 1$ adds row $n + 1$ to each matrix; no row $t \le n$ reads it, so these rows are unchanged.
+Applied in every layer, the outputs at positions $t \le n$ of the whole decoder are unchanged, which is why their keys and
+values can be kept and reused.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: computes the hidden states of SmolLM2-135M on a sentence and on the same sentence with one more
+token, and checks that the states of the shared positions agree to rounding.
+:::
+::::
+:::
+
+The fourth exercise inverts the formula for the context. It gives the longest sequence that fits in a given memory.
+
+::: {#exr-att-kv-max-context}
+#### The longest context that fits
+
+Show that the largest $n$ with $M_{\text{KV}} \le M$ is $\lfloor M/(2BDh_{\text{kv}}d_kb_{\text{val}}) \rfloor$, and evaluate it for
+SmolLM2-135M with $B = 32$ and $M = 4$ GiB.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$M_{\text{KV}}$ is increasing and linear in $n$, so $M_{\text{KV}} \le M$ if and only if $n \le M/(2BDh_{\text{kv}}d_kb_{\text{val}})$, and
+the largest integer is the floor. For SmolLM2-135M one token of one sequence takes $23\,040$ bytes
+(@exm-att-kv-smollm), so $n \le 4 \cdot 2^{30}/(32 \cdot 23\,040) = 5825.4$: $n = 5825$, below the context of $8192$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #23: reports the cache size of SmolLM2-135M for $32$ sequences of $5825$ and $5826$ tokens.
+:::
+::::
+:::
+
+The fifth exercise makes Ainslie et al.'s remark about width precise for multi-head attention. It finds the number of
+tokens at which the cache equals the weights.
+
+::: {#exr-att-kv-vs-weights}
+#### When the cache equals the weights
+
+A multi-head decoder has $D$ layers with $4d^2$ attention weights and $8d^2$ feed-forward weights each (embeddings
+ignored), stored at the same precision as the cache. Show that the cache equals the weights when $Bn = 6d$, and evaluate
+for GPT-2 small.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The weights take $12Dd^2b_{\text{val}}$ bytes and the cache $2BDndb_{\text{val}}$. Equality means $2Bnd = 12d^2$, that is $Bn = 6d$. The number of
+tokens grows linearly with the width: a wider model can hold more tokens before the cache dominates. For GPT-2 small, $6
+\cdot 768 = 4608$ tokens, four and a half full sequences; with $12 \cdot 12 \cdot 768^2 = 8.5 \times 10^7$ weights in its
+blocks, this is $1.7 \times 10^8$ bytes each at two bytes per value.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #23: reports the block weights and the cache of GPT-2 small for $4608$ tokens, which agree.
+:::
+::::
+:::
+
+During generation each new position reads the cached keys and values of all earlier ones. The sixth exercise totals this
+traffic, the quantity that Shazeer identifies as the bottleneck.
+
+::: {#exr-att-kv-traffic}
+#### Total traffic over a generation
+
+Assume that the attention at position $t$ reads the keys and values of positions $1, \dots, t$ once in every layer. Show
+that generating positions $1, \dots, N$ reads $BDh_{\text{kv}}d_kb_{\text{val}}\,N(N+1)$ bytes, and compare with Shazeer's
+$\Theta(bn^2d)$ for multi-head attention [@shazeerFastTransformerDecoding2019, Sec. 2.4.1].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Position $t$ reads $t$ positions of $2h_{\text{kv}}d_k$ values per layer and sequence, $2BDth_{\text{kv}}d_kb_{\text{val}}$ bytes.
+The sum over
+$t = 1, \dots, N$ is $2BDh_{\text{kv}}d_kb_{\text{val}}\,N(N+1)/2 = BDh_{\text{kv}}d_kb_{\text{val}}\,N(N+1)$. For multi-head attention
+$h_{\text{kv}}d_k =
+d$ and one layer gives $\Theta(BN^2d)$ values, Shazeer's term with $b = B$ and $n = N$. Grouped-query attention divides it
+by $h/h_{\text{kv}}$, multi-query by $h$, which is the $\Theta(bn^2k)$ of his Sec. 3.1.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #23: reports the bytes of cache read when SmolLM2-135M generates $N = 512$ tokens and compares
+them with the formula.
+:::
+::::
+:::
+
+Shazeer also tried reducing the cache by using fewer heads or smaller heads, which lost more quality than multi-query
+attention [@shazeerFastTransformerDecoding2019, Sec. 4.2, Table 1]. The seventh exercise shows that such a model has the
+same cache as a grouped-query one.
+
+::: {#exr-att-kv-fewer-heads}
+#### Fewer heads or shared heads
+
+Show that multi-head attention with $h_{\text{kv}}$ heads of dimension $d_k$ has the same cache and the same key and value
+parameters as grouped-query attention with $h$ query heads of dimension $d_k$ and $h_{\text{kv}}$ key-value heads, and name
+what the second has that the first lacks.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both store $2h_{\text{kv}}d_k$ values per position and layer, so item 2 gives the same $M_{\text{KV}}$; both have
+$h_{\text{kv}}$ key and value projections of size $d \times d_k$. The grouped-query layer has $h$ query heads instead of
+$h_{\text{kv}}$, so $h/h_{\text{kv}}$ different attention patterns over each set of keys, and a query and output projection of
+full width $hd_k$. The extra queries cost no cache, because queries are never stored (item 1).
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds both configurations and compares their reported cache sizes and parameter counts.
+:::
+::::
+:::
+
+Large models are split across devices by heads. Ainslie et al. note that multi-query attention then replicates its single
+key-value head on every partition, and that grouped-query attention removes this waste
+[@ainslieGQATrainingGeneralized2023, Sec. 2.2]. The eighth exercise counts it.
+
+::: {#exr-att-kv-sharding}
+#### Replication across partitions
+
+The query heads are split evenly over $P$ partitions, and each partition stores the key-value heads that its query heads
+read. Assume $P$ divides $h$ and either $h_{\text{kv}}$ divides $P$ or $P$ divides $h_{\text{kv}}$. Show that the total
+cache over
+all partitions is $2BDnd_kb_{\text{val}}\max(h_{\text{kv}}, P)$, so that it exceeds $M_{\text{KV}}$ by the factor $P/h_{\text{kv}}$ when
+$h_{\text{kv}} < P$, and that $h_{\text{kv}} = P$ has no waste.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Each partition holds $h/P$ consecutive query heads. If $P$ divides $h_{\text{kv}}$, the groups have $h/h_{\text{kv}} \le h/P$
+heads and $h/P$ is a multiple of $h/h_{\text{kv}}$, so a partition contains exactly $h_{\text{kv}}/P$ whole groups and stores
+their heads; no head is stored twice, and the total is $h_{\text{kv}}$ heads. If $h_{\text{kv}}$ divides $P$, each group of
+$h/h_{\text{kv}}$ heads is split over $P/h_{\text{kv}}$ partitions, each of which reads one key-value head; the total is $P$
+heads. In both cases the count is $\max(h_{\text{kv}}, P)$ heads of $2BDnd_kb_{\text{val}}$ bytes, and the factor over $M_{\text{KV}}$ is
+$\max(1, P/h_{\text{kv}})$. Multi-query attention on $8$ partitions stores $8$ copies of its cache; $h_{\text{kv}} = 8$ stores
+each head once.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: tabulates $\max(h_{\text{kv}}, P)/h_{\text{kv}}$ for $h = 32$, $P = 8$ and every admissible
+$h_{\text{kv}}$.
+:::
+::::
+:::
+
+The ninth exercise is a design problem in the manner of @exm-att-kv-budget. It combines the divisibility constraint of the
+definition with the formula.
+
+::: {#exr-att-kv-design}
+#### Designing for a budget
+
+A model has $D = 40$, $h = 40$, $d_k = 128$ and stores the cache in two bytes per value. It must serve $B = 4$ sequences of
+$n = 16\,384$ tokens within $16$ GiB of cache. Find all admissible $h_{\text{kv}}$ and the cache of the largest.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+One key-value head costs $2 \cdot 4 \cdot 40 \cdot 16\,384 \cdot 128 \cdot 2 = 1\,342\,177\,280$ bytes, $1.25$ GiB. So
+$h_{\text{kv}} \le 16/1.25 = 12.8$, and the divisors of $40$ up to $12$ are $1, 2, 4, 5, 8, 10$. The largest, $h_{\text{kv}} =
+10$, needs $12.5$ GiB.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #23: reports the cache size of the configuration for each admissible $h_{\text{kv}}$.
+:::
+::::
+:::
+
+Some models use different numbers of key-value heads in different layers. The last exercise extends the proposition to
+them and finds the reduction factor.
+
+::: {#exr-att-kv-per-layer}
+#### Different layers, different sharing
+
+Let layer $l$ have $h^{(l)}_{\text{kv}}$ key-value heads, all with the same $h$ and $d_k$. Show that $M_{\text{KV}} = 2Bnd_kb_{\text{val}}
+\sum_{l=1}^D h^{(l)}_{\text{kv}}$ and that the reduction factor relative to multi-head attention is $h/\bar h_{\text{kv}}$, with
+$\bar h_{\text{kv}}$ the mean of the $h^{(l)}_{\text{kv}}$. Evaluate it for $h = 32$ with $16$ layers at $h_{\text{kv}} = 8$ and
+$16$ at $h_{\text{kv}} = 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The count in the proof of item 2 is per layer: layer $l$ stores $2Bnh^{(l)}_{\text{kv}}d_k$ values. Summing over layers and
+multiplying by $b_{\text{val}}$ gives the formula. The multi-head cache is $2Bnd_kb_{\text{val}}\,Dh$, and the quotient is $Dh/\sum_l
+h^{(l)}_{\text{kv}} = h/\bar h_{\text{kv}}$. For the example, $\bar h_{\text{kv}} = (16 \cdot 8 + 16 \cdot 2)/32 = 5$ and the
+factor is $32/5 = 6.4$; it is not the mean of the per-layer factors $4$ and $16$, which is $10$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds a configuration with per-layer key-value heads and compares its reported cache with the
+formula.
+:::
+::::
+:::
+::::
+
+## Sliding-window attention
+
+Grouped-query attention shrinks the cache by a constant factor but leaves the quadratic term of the arithmetic untouched.
+The other way to reduce both is to let each position attend only to a fixed number of recent positions. Shazeer trained
+such "local" versions of his decoders, whose self-attention layers "restrict attention to the current position and the
+previous 31 positions", and found them orthogonal to multi-query attention
+[@shazeerFastTransformerDecoding2019, Sec. 4.1]; Kamath et al. list "locally banded sparse attention" among the efficient
+variants of the transformer [@kamathLargeLanguageModels2024, Sec. 2.3.10.5]. The definition below states the pattern for
+the grouped-query layer of this section. It changes only the mask.
+
+:::: {.statement-box}
+::: {#def-att-sliding-window-attention}
+#### Sliding-window attention
+
+Let $w \ge 1$ be an integer, the **window**. The window of position $t$ is $\mathcal W(t) = \{s : \max(1, t - w + 1) \le s
+\le t\}$, the position itself and the $w - 1$ positions before it. A **sliding-window attention** layer with window $w$ is a
+causal grouped-query attention layer (@def-att-grouped-query-attention) in which the causal mask is replaced by the
+**window mask** $\mathbf M^{(w)}$, with $M^{(w)}_{ts} = 0$ if $s \in \mathcal W(t)$ and $M^{(w)}_{ts} = -\infty$ otherwise.
+:::
+
+::::
+
+The window mask keeps a band of width $w$ below and on the diagonal of the score matrix, where the causal mask keeps the
+whole lower triangle. Shazeer's local layers have $w = 32$. The examples below show the extremes of the definition, the
+band, and the price paid in the attention weights; the theorem that follows counts what the band saves and what it costs
+in reach.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The smallest window turns attention into a position-wise map. The first example works it out. Nothing is then mixed
+between positions.
+
+::: {#exm-att-swa-one}
+#### Window one
+
+For $w = 1$, $\mathcal W(t) = \{t\}$, so each row of scores has one finite entry and the softmax gives it weight $1$. Head $i$
+returns $\mathbf x_t\mathbf W^V_{\kappa(i)}$ at position $t$: the layer mixes no information between positions and is a
+linear map applied to each token, like the feed-forward block.
+:::
+
+At the other extreme the window is never binding. The second example records that the definition then gives back causal
+attention.
+
+::: {#exm-att-swa-large}
+#### A window as long as the sequence
+
+If $w \ge n$, then for every $t \le n$, $t - w + 1 \le 0$, so $\mathcal W(t) = \{1, \dots, t\}$ and $\mathbf M^{(w)}$ is the
+causal mask. Sliding-window attention with $w \ge n$ is causal grouped-query attention.
+:::
+
+Even with a small window the first rows behave causally, because there are fewer than $w$ earlier positions. The third
+example identifies these rows.
+
+::: {#exm-att-swa-first-rows}
+#### The first $w$ rows
+
+For $t \le w$, $\max(1, t - w + 1) = 1$ and $\mathcal W(t) = \{1, \dots, t\}$: row $t$ is the causal row. From $t = w$ on, the
+window has exactly $w$ positions and slides by one position per row. So $\mathcal W(t)$ has $\min(t, w)$ elements.
+:::
+
+A picture of the mask makes the band visible. The fourth example draws it next to the causal mask for a short sequence.
+
+::: {#exm-att-swa-mask}
+#### The mask for $n = 8$, $w = 3$
+
+The window mask keeps $1 + 2 + 3 \cdot 6 = 21$ entries, the causal mask $36$ (@fig-att-window-mask). The difference grows
+with $n$: every further row adds $3$ kept entries to the band and one more than the previous row to the triangle.
+
+![The entries $(t, s)$ that the causal mask (left) and the window mask with $w = 3$ (right) keep in an $8 \times 8$ score
+matrix.](figures/att-window-mask.svg){#fig-att-window-mask width=75%}
+:::
+
+The kept entries form a band, a structure that linear algebra knows well. The fifth example states it in those terms.
+
+::: {#exm-att-swa-band}
+#### A banded matrix
+
+The attention weights $\mathbf A$ of a sliding-window head satisfy $A_{ts} = 0$ unless $0 \le t - s \le w - 1$: $\mathbf A$
+is lower triangular with lower bandwidth $w - 1$. Multiplying it by the $n \times d_k$ values costs at most $w$ multiply-adds
+per output entry, instead of up to $n$ for a full lower-triangular $\mathbf A$.
+:::
+
+The window changes the attention weights, not only their number. The sixth example compares one row with and without the
+window.
+
+::: {#exm-att-swa-row}
+#### One row with and without the window
+
+Let row $t = 5$ have scaled scores $(3, 0, 1, 2, 0)$ at $s = 1, \dots, 5$. The causal softmax gives weights $(0.624, 0.031,
+0.084, 0.230, 0.031)$. With $w = 3$ only $s = 3, 4, 5$ remain, with weights $(0.245, 0.665, 0.090)$. The position that the
+full row weighted most, $s = 1$, is out of reach: the window discards $65.5\%$ of the causal weight.
+:::
+
+Shazeer measured what a window of $32$ saves in decoding. The seventh example sets his numbers beside the count of kept
+entries.
+
+::: {#exm-att-swa-shazeer}
+#### Shazeer's local decoder
+
+With target sequences of $n = 128$ and $w = 32$, a head keeps $\sum_{t=1}^{128}\min(t, 32) = 528 + 96 \cdot 32 = 3600$
+entries, against $128 \cdot 129/2 = 8256$ causal ones, $43.6\%$. The decoder time per token of his multi-head model fell
+from $46\,\mu$s to $23\,\mu$s with local attention, at a perplexity of $\ln(\text{PPL}) = 1.427$ against $1.424$
+[@shazeerFastTransformerDecoding2019, Tables 1 and 2].
+:::
+
+Restricting each position to its window restricts what one layer can transmit. The eighth example states the one-layer
+case, which the theorem extends to $D$ layers.
+
+::: {#exm-att-swa-one-layer}
+#### What one layer can see
+
+In one sliding-window layer, the output at position $t$ is computed from the layer's input at the positions of
+$\mathcal W(t)$ only: the query of $t$ and the keys and values of $\mathcal W(t)$. Changing the input at a position $s \le
+t - w$ does not change it. For $w = 4096$, a token cannot read, in one layer, a token $5000$ positions back.
+:::
+
+The window also bounds the cache. Combined with @prp-att-kv-cache-size, only the keys and values of the last $w$ positions
+of each layer are ever read again.
+
+::: {#exm-att-swa-cache}
+#### A cache bounded by the window
+
+Since no later position reads keys or values older than $w$ positions, a decoder whose layers all use windows needs to keep
+only $\min(n, w)$ positions per layer, $2BD\min(n, w)h_{\text{kv}}d_kb_{\text{val}}$ bytes. For the model of @exm-att-kv-long-context
+with $w = 4096$ and $n = 32\,768$, this is $512$ MiB instead of $4$ GiB, the factor $n/w = 8$.
+:::
+
+Models often alternate windowed and full layers. The last example computes the cache of such a model, a combination of
+the two variants of this section.
+
+::: {#exm-att-swa-interleaved}
+#### Alternating windowed and full layers
+
+If $16$ of the $32$ layers of the model of @exm-att-kv-long-context use $w = 4096$ and the other $16$ full causal attention,
+the cache at $n = 32\,768$ is $2 \cdot 8 \cdot 128 \cdot 2 \cdot (16 \cdot 32\,768 + 16 \cdot 4096) = 2\,415\,919\,104$ bytes,
+$2.25$ GiB: the full layers hold $8/9$ of it.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise counts kept entries for a small case. It is the count of @exm-att-swa-mask with other numbers. Only
+the first rows differ from a full band.
+
+::: {#exr-att-swa-count-small}
+#### Kept entries for $n = 10$, $w = 4$
+
+Count the entries of a $10 \times 10$ score matrix that the window mask with $w = 4$ keeps, and compare with the causal mask.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Rows $1$ to $4$ keep $1 + 2 + 3 + 4 = 10$ entries and rows $5$ to $10$ keep $4$ each, $24$, in all $34$; the causal mask keeps
+$55$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: builds a small model with a window of $4$, reads the attention weights of one head on $10$ tokens
+and counts the nonzero entries.
+:::
+::::
+:::
+
+The second exercise makes the first two examples precise. It proves both extremes of the definition. Both follow from
+the window of a single position.
+
+::: {#exr-att-swa-extremes}
+#### The two extremes
+
+Show that sliding-window attention with $w \ge n$ is causal attention, and that with $w = 1$ head $i$ returns $\mathbf x_t
+\mathbf W^V_{\kappa(i)}$ at position $t$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+If $w \ge n \ge t$, then $t - w + 1 \le 1$, so $\mathcal W(t) = \{1, \dots, t\}$ and $\mathbf M^{(w)}$ equals the causal mask
+entry by entry. If $w = 1$, $\mathcal W(t) = \{t\}$, so row $t$ of the scores has a single finite entry; the softmax maps it
+to $e^{c}/e^{c} = 1$ and all others to $0$, and the output row is $1 \cdot \mathbf v_t = \mathbf x_t\mathbf W^V_{\kappa(i)}$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: builds a small model with $w = 1$ and checks that every head's attention weights form the
+identity matrix.
+:::
+::::
+:::
+
+The third exercise asks for the size of a window. It is used in every count that follows. It distinguishes early rows
+from later ones.
+
+::: {#exr-att-swa-window-size}
+#### The size of a window
+
+Show that $|\mathcal W(t)| = \min(t, w)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mathcal W(t)$ is the set of integers from $a = \max(1, t - w + 1)$ to $t$, which has $t - a + 1$ elements. If $t \le w$, then
+$a = 1$ and the size is $t$; if $t > w$, then $a = t - w + 1$ and the size is $w$. In both cases it is $\min(t, w)$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: prints the number of nonzero attention weights in each row of one head of a windowed model.
+:::
+::::
+:::
+
+The fourth exercise proves the band structure of @exm-att-swa-band. It needs only the definition of the window.
+Positivity of the exponential does the rest.
+
+::: {#exr-att-swa-banded}
+#### The weights are banded
+
+Show that the attention weights of a sliding-window head satisfy $A_{ts} > 0$ if $0 \le t - s \le w - 1$ and $A_{ts} = 0$
+otherwise.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$s \in \mathcal W(t)$ means $\max(1, t - w + 1) \le s \le t$, that is (for $s \ge 1$) $0 \le t - s \le w - 1$. For such $s$ the
+masked score is finite and its exponential positive, so $A_{ts} > 0$. For other $s$ the score is $-\infty$ and its exponential
+is $0$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: reads the attention weights of a windowed model and checks that they vanish exactly outside the
+band.
+:::
+::::
+:::
+
+The fifth exercise recomputes a row like @exm-att-swa-row. It shows how strongly a window can redistribute the weights.
+The numbers are chosen to be computed by hand.
+
+::: {#exr-att-swa-row}
+#### A row of weights
+
+Row $t = 4$ has scaled scores $(0, 1, 2, 3)$. Compute its causal weights and its weights with $w = 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The exponentials are $1, 2.718, 7.389, 20.086$ with sum $31.193$, so the causal weights are $(0.032, 0.087, 0.237, 0.644)$.
+With $w = 2$ only $s = 3, 4$ remain, and the weights are $7.389/27.475 = 0.269$ and $20.086/27.475 = 0.731$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: reads row $4$ of one head of a causal and of a windowed small model that share their weights, on
+the same four tokens, and prints both rows of weights.
+:::
+::::
+:::
+
+The sixth exercise measures the saving of the window as a fraction of the causal entries. The answer depends on the ratio
+of the window to the sequence length.
+
+::: {#exr-att-swa-fraction}
+#### The fraction of entries kept
+
+For $n \ge w$, the window keeps $nw - w(w-1)/2$ entries (the theorem below proves it). Show that the
+fraction of the causal entries kept is $w(2n - w + 1)/(n(n+1))$, that it is at most $2w/n$, and evaluate it for $n = 32\,768$,
+$w = 4096$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(nw - w(w-1)/2)/(n(n+1)/2) = (2nw - w^2 + w)/(n(n+1)) = w(2n - w + 1)/(n(n+1))$. Since $2n - w + 1 \le 2n + 2 = 2(n + 1)$,
+the fraction is at most $2w/n$. For the numbers it is $4096 \cdot 61\,441/(32\,768 \cdot 32\,769) = 0.234$, below $2w/n =
+0.25$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reports the attention FLOPs of a configuration with and without a window of $4096$ at $n = 32\,768$.
+:::
+::::
+:::
+
+@exm-att-swa-cache rests on a claim about which keys and values are read. The seventh exercise proves it. It is item 1
+of the proposition restricted to a window.
+
+::: {#exr-att-swa-old-keys}
+#### Old keys are never read
+
+Show that in a sliding-window layer, the outputs at positions $t' \ge t$ do not depend on the keys and values of positions
+$s \le t - w$, and deduce that a decoder generating position $t + 1$ needs only the keys and values of positions $t - w + 2,
+\dots, t$ in each layer, besides those of the new position.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Row $t'$ reads the keys and values of $\mathcal W(t') \subseteq \{t' - w + 1, \dots, t'\}$, and $s \le t - w \le t' - w$ is not
+in it. Position $t + 1$ reads $\mathcal W(t + 1) \subseteq \{t - w + 2, \dots, t + 1\}$; by item 1 of @prp-att-kv-cache-size
+everything else it needs is computed from position $t + 1$ itself. So at most $w - 1$ earlier positions per layer must be
+kept.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #23, #25: generates from a windowed model with a cache limited to the last $w$ positions and checks that the
+tokens agree with generation from an unlimited cache.
+:::
+::::
+:::
+
+Shazeer padded the memory tensors of his local layers to the window size, so that each decoding step had the same shape
+[@shazeerFastTransformerDecoding2019, Sec. 4.3, footnote 1]. The eighth exercise measures the extra work.
+
+::: {#exr-att-swa-padding}
+#### The price of padding
+
+If every row is computed with $w$ entries, padded where fewer exist, show that a head computes $nw$ entries instead of
+$nw - w(w-1)/2$ (for $n \ge w$), an overhead factor $1/(1 - (w - 1)/2n)$. Evaluate it for Shazeer's $n = 128$, $w = 32$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$n$ rows of $w$ entries are $nw$. The quotient is $nw/(nw - w(w-1)/2) = 1/(1 - (w-1)/2n)$. For $n = 128$, $w = 32$: $4096$
+entries instead of $3600$, a factor $1/(1 - 31/256) = 1.138$, about $14\%$ extra work.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reports the score FLOPs of a windowed configuration at $n = 128$ with and without padding.
+:::
+::::
+:::
+
+The ninth exercise relates the windowed weights to the causal ones. They are the same weights, renormalised over the
+window.
+
+::: {#exr-att-swa-renormalise}
+#### Renormalisation
+
+Let $a_{ts}$ be the causal weights of a row and $a^{(w)}_{ts}$ the windowed weights computed from the same scores. Show that
+$a^{(w)}_{ts} = a_{ts}/m_t$ for $s \in \mathcal W(t)$, with $m_t = \sum_{s' \in \mathcal W(t)} a_{ts'}$, and check it on
+@exm-att-swa-row.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With scores $c_s$, $a_{ts} = e^{c_s}/Z$ with $Z = \sum_{s' \le t} e^{c_{s'}}$ and $a^{(w)}_{ts} = e^{c_s}/Z_w$ with $Z_w
+= \sum_{s'
+\in \mathcal W(t)} e^{c_{s'}}$. Then $m_t = Z_w/Z$ and $a_{ts}/m_t = e^{c_s}/Z_w = a^{(w)}_{ts}$. In @exm-att-swa-row, $m_5 =
+0.084 + 0.230 + 0.031 = 0.345$ and $0.230/0.345 = 0.665$, the windowed weight of $s = 4$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the causal and windowed attention weights of two small models that share all weights and
+checks the renormalisation on one row.
+:::
+::::
+:::
+
+The last exercise measures how far the window moves a row of weights. The answer is the causal weight that falls outside
+the window, counted twice.
+
+::: {#exr-att-swa-distance}
+#### How much the window changes a row
+
+With the notation of @exr-att-swa-renormalise, show that $\sum_{s \le t}|a^{(w)}_{ts} - a_{ts}| = 2(1 - m_t)$, where
+$a^{(w)}_{ts} = 0$ outside the window, and evaluate it for @exm-att-swa-row.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Inside the window, $a^{(w)}_{ts} - a_{ts} = a_{ts}(1/m_t - 1) \ge 0$, and these differences sum to $m_t(1/m_t - 1) = 1 -
+m_t$. Outside it, $|a^{(w)}_{ts} - a_{ts}| = a_{ts}$, and these sum to $1 - m_t$ because the causal weights sum to one. The
+total is $2(1 - m_t)$. In @exm-att-swa-row, $m_5 = 0.345$ and the distance is $1.31$, close to the maximum $2$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: computes the distance between the causal and windowed rows of two small models on one sentence and
+compares it with $2(1 - m_t)$.
+:::
+::::
+:::
+::::
+
+## Cost and reach of sliding windows
+
+The window removes all but $w$ entries of each row, so the quadratic term of @thm-att-attention-cost should become linear
+in $n$. What is lost is direct access to distant positions. A position outside the window can still influence position $t$,
+through an intermediate position that lies in the window of $t$ and has the distant one in its own window, one layer
+earlier. The theorem below counts the arithmetic and identifies exactly which input positions can reach position $t$ after
+$D$ layers. The receptive field grows by $w - 1$ positions per layer, about $Dw$ after $D$ layers. Neither the theorem nor
+its proof is taken from a source; the count in item 1 completes Shazeer's observation that local attention reduces the
+number of positions attended to [@shazeerFastTransformerDecoding2019, Sec. 2.4.1].
+
+:::: {.statement-box}
+::: {#thm-att-sliding-window-cost}
+#### Cost and receptive field of sliding-window attention
+
+Consider $D$ layers of sliding-window attention with window $w$ (@def-att-sliding-window-attention), $hd_k = d$, acting on
+$n$ positions, with all other operations of the layers acting on each position separately.
+
+1. The window mask keeps, per head,
+   $$
+   E(n, w) = \sum_{t=1}^n \min(t, w) = \begin{cases} n(n+1)/2, & n \le w,\\ nw - w(w-1)/2, & n \ge w,\end{cases}
+   $$
+   entries, and $E(n, w) \le nw$. The scores and weighted sums of one layer take $4d\,E(n, w) \le 4ndw$ FLOPs, linear in $n$
+   for fixed $w$, while the projections take the $4nd^2 + 4nd\,h_{\text{kv}}d_k$ FLOPs of @thm-att-attention-cost.
+2. Say that an input position $s$ **reaches** position $t$ of layer $D$ if there is a chain $s = s_0 \le s_1 \le \dots \le s_D =
+   t$ with $s_{l-1} \in \mathcal W(s_l)$ for $l = 1, \dots, D$. The set of these $s$, the **receptive field** of $t$, is
+   $$
+   \mathcal R_D(t) = \{s : \max(1, t - D(w - 1)) \le s \le t\},
+   $$
+   with $\min(t, D(w-1) + 1)$ elements, and the output of layer $D$ at position $t$ is a function of the inputs at the
+   positions of $\mathcal R_D(t)$ only.
+:::
+
+::::
+
+*Proof.* Item 1. Row $t$ keeps $|\mathcal W(t)| = \min(t, w)$ entries (@exr-att-swa-window-size), so $E(n, w) = \sum_{t=1}^n
+\min(t, w)$. If $n \le w$ every term is $t$ and the sum is $n(n+1)/2$. If $n \ge w$, the terms $t = 1, \dots, w - 1$ give
+$w(w-1)/2$ and the $n - w + 1$ terms $t = w, \dots, n$ give $(n - w + 1)w$, in all $w(w-1)/2 + nw - w^2 + w = nw -
+w(w-1)/2$. Each term is at most $w$, so $E(n, w) \le nw$. As in the proof of @thm-att-attention-cost, each kept entry costs
+$2d_k$ FLOPs for its score and $2d_k$ for its share of the weighted sum, so a head takes $4d_k E(n, w)$ FLOPs and the $h$
+heads $4d\,E(n, w)$; the projections do not see the mask.
+
+Item 2, the receptive field, by induction on $D$. For $D = 1$, a chain is a single step $s_0 \in \mathcal W(t)$, so
+$\mathcal R_1(t) = \mathcal W(t) = \{s : \max(1, t - (w - 1)) \le s \le t\}$. Assume the claim for $D - 1$. A chain of length
+$D$ ending at $t$ consists of a step $s_{D-1} = u \in \mathcal W(t)$ and a chain of length $D - 1$ ending at $u$, so
+$$
+\mathcal R_D(t) = \bigcup_{u \in \mathcal W(t)} \mathcal R_{D-1}(u) = \bigcup_{u = u_0}^{t} [a_u, u], \qquad u_0 = \max(1, t
+- w + 1), \quad a_u = \max(1, u - (D - 1)(w - 1)),
+$$
+where $[a, b]$ denotes the integers from $a$ to $b$. The left ends $a_u$ increase with $u$ and $a_u \le u$, so every interval
+lies in $[a_{u_0}, t]$, and every integer of $[a_{u_0}, t]$ lies in one of them: those up to $u_0$ in $[a_{u_0}, u_0]$, and
+each $u > u_0$ in $[a_u, u]$. Hence $\mathcal R_D(t) = [a_{u_0}, t]$. If $u_0 = t - w + 1 \ge 1$, then $a_{u_0} = \max(1, t -
+D(w-1))$; if $u_0 = 1$, then $a_{u_0} = 1$ and also $\max(1, t - D(w - 1)) = 1$, because $t - D(w - 1) \le t - w + 1 \le 1$.
+The number of elements is $t - \max(1, t - D(w - 1)) + 1 = \min(t, D(w - 1) + 1)$.
+
+Item 2, the dependence. In a layer, the output at position $u$ is computed from the layer's input at $u$, which gives the
+query, and at the positions of $\mathcal W(u)$, which give the keys and values; the residual connection and the position-wise
+operations use the input at $u \in \mathcal W(u)$ only. So the output of layer $l$ at $u$ is a function of the outputs of
+layer $l - 1$ at the positions of $\mathcal W(u)$. Composing these statements for $l = D, D - 1, \dots, 1$, the output of
+layer $D$ at $t$ is a function of the inputs at the positions $s$ joined to $t$ by a chain, that is of $\mathcal R_D(t)$.
+$\square$
+
+The theorem does not claim that every position of $\mathcal R_D(t)$ has a large influence on $t$, only that no position
+outside it has any. Information from $D(w-1)$ positions back must pass through $D$ windows, one per layer, and the
+attention weights along the chain can make it arbitrarily small, as @exm-att-swa-row suggests.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example is the case of one layer. It ties item 2 back to the definition. The receptive field is then the
+window itself.
+
+::: {#exm-att-swc-one-layer}
+#### One layer
+
+For $D = 1$, $\mathcal R_1(t) = [\max(1, t - w + 1), t] = \mathcal W(t)$, with $\min(t, w)$ elements: in one layer a position
+sees exactly its window, as in @exm-att-swa-one-layer.
+:::
+
+Three layers with a window of four can be drawn. The second example follows the chains back from the last position and
+draws the field layer by layer.
+
+::: {#exm-att-swc-figure}
+#### Three layers, window four
+
+For $n = 12$, $w = 4$, $D = 3$ and $t = 12$, the field after one layer is $[9, 12]$, after two $[6, 12]$, after three $[3, 12]$:
+$10 = 3 \cdot 3 + 1$ positions (@fig-att-receptive-field). Positions $1$ and $2$ cannot influence position $12$ in a
+three-layer model.
+
+![The positions of each layer joined to position $12$ of layer $3$ by a chain of windows of size $w = 4$ (filled), with the
+attention steps between them.](figures/att-receptive-field.svg){#fig-att-receptive-field width=85%}
+:::
+
+The count of item 1 can be checked on the mask of @fig-att-window-mask. The third example also turns it into FLOPs.
+
+::: {#exm-att-swc-small-count}
+#### Checking the count
+
+For $n = 8$ and $w = 3$, $nw - w(w-1)/2 = 24 - 3 = 21$, the number counted in @exm-att-swa-mask. With $d = 64$ the scores and
+weighted sums of one layer take $4 \cdot 64 \cdot 21 = 5376$ FLOPs, against $2 \cdot 8 \cdot 9 \cdot 64 = 9216$ for causal
+attention.
+:::
+
+Shazeer's local decoder is the first published use of the pattern in this section's sources. The fourth example reads its
+saving from item 1.
+
+::: {#exm-att-swc-shazeer}
+#### Shazeer's local decoder
+
+With $n = 128$ and $w = 32$, $E = 128 \cdot 32 - 32 \cdot 31/2 = 4096 - 496 = 3600$, as in @exm-att-swa-shazeer; the score
+arithmetic falls to $43.6\%$ of the causal one. Since $128 \le 4 \cdot 1024$, the projections dominate the layer anyway
+(@thm-att-attention-cost), and the measured gain came from the smaller memory traffic of decoding, not from arithmetic.
+:::
+
+The linear growth in $n$ is the point of the window. The fifth example doubles a long context and compares the growth with
+causal attention.
+
+::: {#exm-att-swc-doubling}
+#### Doubling a long context
+
+With $w = 4096$, $E(16\,384, w) = 58\,722\,304$ and $E(32\,768, w) = 125\,831\,168$: doubling $n$ multiplies the kept entries by
+$2.14$, against almost $4$ for causal attention. As $n$ grows the factor tends to $2$, because $E(n, w) = nw - w(w-1)/2$ is an
+affine function of $n$.
+:::
+
+The receptive field grows with depth. The sixth example shows that a moderate window in a deep model reaches far beyond a
+long context.
+
+::: {#exm-att-swc-deep-field}
+#### Reach of a deep model
+
+A model with $D = 32$ layers and $w = 4096$ has a receptive field of $32 \cdot 4095 + 1 = 131\,041$ positions: at the last
+layer every position of a context of $32\,768$ tokens can reach every later one, although no single layer looks back more
+than $4095$ positions.
+:::
+
+The seventh example inverts the field size. It asks how many layers a window needs to cover a context. The answer is a
+ceiling of a quotient.
+
+::: {#exm-att-swc-layers-needed}
+#### Layers needed to cover a context
+
+Position $n$ reaches position $1$ when $n - D(w - 1) \le 1$, that is $D \ge (n - 1)/(w - 1)$. For $n = 32\,768$ and $w =
+4096$, $(n - 1)/(w - 1) = 32\,767/4095 = 8.0017$, so nine layers are needed; eight leave the first two positions out of reach
+of the last.
+:::
+
+With $w = 2$ each layer looks back one position. The eighth example shows that the field then grows by one per layer, as
+for a stack of convolutions of width two.
+
+::: {#exm-att-swc-window-two}
+#### Window two
+
+For $w = 2$ the field after $D$ layers is $[\max(1, t - D), t]$, of size $\min(t, D + 1)$. A twelve-layer model with $w = 2$
+lets a token depend on the twelve tokens before it and no others, whatever the context length.
+:::
+
+The ninth example applies item 1 to a whole model. It uses the hypothetical configuration of @exm-att-kv-long-context.
+Both terms of the attention cost are computed.
+
+::: {#exm-att-swc-model}
+#### A whole model with and without windows
+
+With $d = 4096$, $h_{\text{kv}}d_k = 1024$, $D = 32$ and $n = 32\,768$, each layer's projections take $4nd(d + 1024) = 2.75
+\times 10^{12}$ FLOPs. Causal scores and sums add $2n(n+1)d = 8.80 \times 10^{12}$ per layer, windowed ones with $w = 4096$
+only $4d\,E(n, w) = 2.06 \times 10^{12}$. Over the $32$ layers the attention costs $3.69 \times 10^{14}$ FLOPs without windows
+and $1.54 \times 10^{14}$ with them, $2.4$ times less.
+:::
+
+The last example combines windowed and full layers, as in @exm-att-swa-interleaved. One full layer is enough to restore an
+unlimited receptive field.
+
+::: {#exm-att-swc-mixed}
+#### One full layer restores the reach
+
+Suppose layer $l$ of the stack uses full causal attention and the others windows. A chain from $s \le t$ to $(D, t)$ can stay
+at position $t$ in layers $D, D-1, \dots, l + 1$ (since $t \in \mathcal W(t)$), jump from $t$ to $s$ in the full layer $l$,
+and stay at $s$ in the layers below. So every $s \le t$ reaches $t$: the receptive field is $[1, t]$, while the cache and the
+arithmetic of the windowed layers keep the bounds of item 1 and @exm-att-swa-cache.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise evaluates item 1. It compares the windowed and causal counts at a moderate length. The ratio shows
+the saving at a moderate length.
+
+::: {#exr-att-swc-evaluate}
+#### Evaluating the count
+
+Compute $E(1000, 100)$, the score and sum FLOPs of one layer with $d = 1024$, and the ratio to causal attention.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$E = 100\,000 - 4950 = 95\,050$. The FLOPs are $4 \cdot 1024 \cdot 95\,050 = 389\,324\,800$, against $2 \cdot 1000 \cdot 1001
+\cdot 1024 = 2\,050\,048\,000$ causal, a ratio of $0.19$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reports the attention FLOPs of a configuration with $d = 1024$ at $n = 1000$, with a window of $100$
+and without.
+:::
+::::
+:::
+
+The second exercise proves the count of item 1 by counting what the window removes. Both counts must agree. It is an
+independent check of the formula.
+
+::: {#exr-att-swc-complement}
+#### Counting the removed entries
+
+For $n \ge w$, show that the causal entries removed by the window are $(n - w)(n - w + 1)/2$, and recover $E(n, w)$ from
+$n(n+1)/2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Row $t$ loses the causal entries $s \le t - w$, that is $\max(0, t - w)$ of them. Rows $t \le w$ lose none and rows $t = w +
+1, \dots, n$ lose $1, \dots, n - w$, in all $(n - w)(n - w + 1)/2$. Then $n(n+1)/2 - (n - w)(n - w + 1)/2 = (n^2 + n - n^2 +
+2nw - w^2 - n + w)/2 = (2nw - w^2 + w)/2 = nw - w(w-1)/2$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: counts the zero entries of the attention weights of one head of a windowed model and compares
+with $(n - w)(n - w + 1)/2$.
+:::
+::::
+:::
+
+The third exercise applies item 2 to a specific position. It asks for the interval and its size. The second case shows
+the truncation at the start.
+
+::: {#exr-att-swc-field}
+#### A receptive field
+
+For $D = 4$, $w = 5$ and $t = 30$, give $\mathcal R_D(t)$ and its size; then do the same for $t = 10$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$D(w - 1) = 16$. For $t = 30$, $\mathcal R_4(30) = [14, 30]$, with $17 = 16 + 1$ positions. For $t = 10$, $10 - 16 < 1$, so
+$\mathcal R_4(10) = [1, 10]$, with $\min(10, 17) = 10$ positions.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: perturbs one input token of a four-layer windowed model at a time and lists the positions whose
+perturbation changes the output at position $30$.
+:::
+::::
+:::
+
+The fourth exercise brackets the count. It justifies calling it of the order $nw$. The two bounds differ by a factor of
+two only.
+
+::: {#exr-att-swc-bounds}
+#### $E(n, w)$ is of order $nw$
+
+Show that $\tfrac12 nw \le E(n, w) \le nw$ for $n \ge w$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The upper bound is in item 1. For the lower bound, $w - 1 < w \le n$, so $w(w - 1)/2 \le nw/2$ and $E(n, w) = nw - w(w-1)/2
+\ge nw/2$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: tabulates $E(n, w)/(nw)$ from the FLOP accounting for several $n \ge w$.
+:::
+::::
+:::
+
+The fifth exercise compares the windowed scores with the projections. It gives a simple sufficient condition on the
+window. The condition does not involve $n$.
+
+::: {#exr-att-swc-window-vs-projections}
+#### When the projections dominate
+
+Show that in multi-head sliding-window attention the scores and sums cost at most the projections whenever $w \le 2d$,
+whatever $n$. Evaluate the bound for $d = 4096$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By item 1 the scores and sums take $4d\,E(n, w) \le 4ndw$, and the projections of multi-head attention $8nd^2$. If $w \le 2d$,
+then $4ndw \le 8nd^2$. For $d = 4096$, any window up to $8192$ keeps the score arithmetic below the projections at every
+context length, in contrast with causal attention, where it overtakes them at $n + 1 = 4d$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reports the score and projection FLOPs of a configuration with $d = 4096$ and $w = 8192$ at $n = 2^{15},
+2^{17}, 2^{19}$.
+:::
+::::
+:::
+
+The sixth exercise turns @exm-att-swc-layers-needed into a statement. It gives the depth at which a window covers a
+context. The proof is one line from item 2.
+
+::: {#exr-att-swc-min-layers}
+#### The minimum depth
+
+Show that the last position $n$ reaches the first after $D$ layers if and only if $D \ge \lceil (n - 1)/(w - 1) \rceil$ (for $w
+\ge 2$), and evaluate it for SmolLM2-135M's context $n = 8192$ with $w = 1024$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By item 2, $1 \in \mathcal R_D(n)$ if and only if $\max(1, n - D(w - 1)) = 1$, that is $D(w - 1) \ge n - 1$, that is $D \ge
+(n - 1)/(w - 1)$, and since $D$ is an integer, $D \ge \lceil (n - 1)/(w - 1) \rceil$. For $n = 8192$, $w = 1024$:
+$\lceil 8191/1023 \rceil = \lceil 8.007 \rceil = 9$ layers, far fewer than the $30$ of SmolLM2-135M.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: builds windowed models of $8$ and $9$ layers with $w = 1024$ and checks whether the output at the
+last of $8192$ positions changes when the first token is changed.
+:::
+::::
+:::
+
+The seventh exercise fixes the depth instead. It asks for the smallest window that covers a context. It is the previous
+condition solved for $w$.
+
+::: {#exr-att-swc-min-window}
+#### The minimum window
+
+Show that the smallest window for which position $n$ reaches position $1$ through $D$ layers is $w = 1 + \lceil (n - 1)/D
+\rceil$, and evaluate it for $D = 30$ and $n = 8192$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+As in @exr-att-swc-min-layers the condition is $D(w - 1) \ge n - 1$, that is $w - 1 \ge (n - 1)/D$, and the smallest integer
+$w$ is $1 + \lceil (n - 1)/D \rceil$. For $D = 30$, $n = 8192$: $1 + \lceil 273.03 \rceil = 275$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the receptive field reported for a $30$-layer configuration with windows $274$ and $275$.
+:::
+::::
+:::
+
+Some models use different windows in different layers. The eighth exercise generalises item 2 to them. Each layer adds
+its own window minus one.
+
+::: {#exr-att-swc-varying-windows}
+#### Different windows per layer
+
+Let layer $l$ have window $w_l$. Show that $\mathcal R_D(t) = [\max(1, t - \sum_{l=1}^D (w_l - 1)), t]$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By induction on $D$, as in the proof of the theorem. For $D = 1$ it is the window of layer $1$. For the step, the last
+layer contributes $u \in [\max(1, t - w_D + 1), t]$, and by hypothesis $\mathcal R_{D-1}(u) = [\max(1, u - \sum_{l < D}(w_l -
+1)), u]$; these intervals have increasing left ends and contain their right ends, so their union is the interval from the
+left end at the smallest $u$ to $t$. That left end is $\max(1, t - (w_D - 1) - \sum_{l<D}(w_l - 1))$, by the same case
+distinction as in the proof.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: builds a three-layer model with windows $2, 4, 8$ and finds by perturbation the inputs that
+influence the last position.
+:::
+::::
+:::
+
+The ninth exercise proves the claim of @exm-att-swc-mixed. It shows that one full layer suffices for an unlimited receptive
+field.
+
+::: {#exr-att-swc-one-full-layer}
+#### One full layer
+
+Let layer $l$ use full causal attention (window $w_l \ge n$) and the other layers any windows. Show that $\mathcal R_D(t) =
+[1, t]$ for every $t$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By @exr-att-swc-varying-windows, $\mathcal R_D(t) = [\max(1, t - \sum_k (w_k - 1)), t]$, and $\sum_k (w_k - 1) \ge w_l - 1 \ge
+n - 1 \ge t - 1$, so the left end is $1$. Equivalently, the chain $s_k = s$ for $k < l$ and $s_k = t$ for $k \ge l$ is
+admissible, because $s \in \mathcal W_l(t) = [1, t]$ and every position lies in its own window.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: builds a four-layer model with one full layer and three windowed ones and checks by perturbation
+that every earlier token influences the last position.
+:::
+::::
+:::
+
+The last exercise asks what it costs to cover a whole context with windows alone. The answer shows that windows spread the
+quadratic cost over the layers rather than removing it, and that the saving is a factor of about $D/2$.
+
+::: {#exr-att-swc-covering-cost}
+#### The cost of covering a context
+
+Fix $D$ and $n$ with $D$ dividing $n - 1$, and take the smallest covering window $w = 1 + (n - 1)/D$
+(@exr-att-swc-min-window). Show that the score entries of the $D$ layers, $D\,E(n, w)$, are the fraction $w(2n - w +
+1)/(n(n+1))$
+of those of $D$ causal layers, that this fraction tends to $2/D - 1/D^2$ as $n \to \infty$, and evaluate it for $n = 4097$,
+$D = 32$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Since $w \le n$, $E(n, w) = nw - w(w-1)/2 = w(2n - w + 1)/2$, and $D$ causal layers keep $Dn(n+1)/2$ entries; the factor $D$
+cancels in the quotient, which is $w(2n - w + 1)/(n(n+1))$. With $w = 1 + (n - 1)/D$, $w/n \to 1/D$ and $(2n - w + 1)/(n
++ 1) \to
+2 - 1/D$, so the quotient tends to $(1/D)(2 - 1/D) = 2/D - 1/D^2$. For $n = 4097$, $D = 32$: $w = 129$, $E = 528\,513 - 8256 =
+520\,257$, and the fraction is $129 \cdot 8066/(4097 \cdot 4098) = 0.0620$, against the limit $0.0615$. Covering the context
+costs about $n^2$ entries per head over the whole stack, as much as two causal layers, instead of $Dn^2/2$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reports the score FLOPs of a $32$-layer configuration at $n = 4097$ with $w = 129$ and with full causal
+attention, and their ratio.
+:::
+::::
+:::
+::::
+
