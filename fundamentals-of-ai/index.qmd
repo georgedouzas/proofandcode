@@ -1,0 +1,71 @@
+---
+title: "Fundamentals of AI"
+description: "How modern generative models work, from transformer architectures and their training to inference, adaptation, agents, diffusion and evaluation"
+image: "cover.svg"
+categories: [Artificial Intelligence, Machine Learning, Large Language Models, Transformers, Diffusion Models, Agents, Deep Learning]
+order: 6
+---
+
+This tutorial covers how modern generative models work inside. It starts from the transformer of
+[Fundamentals of Machine Learning](../fundamentals-of-machine-learning/index.qmd) and builds the large language model
+of today on it: its architecture, how it is pretrained and on what hardware, how it generates text, how it is
+compressed, adapted and aligned, and how it reasons, retrieves and acts as an agent. It then turns to images, with
+vision-language models and diffusion, and ends with how such models are evaluated, made safe and interpreted. It has
+fourteen chapters, in reading order:
+
+1. [Modern architectures](modern-architectures/index.qmd): the decoder-only transformer, normalisation, positional encodings, attention variants, mixture of experts, state-space models and long context.
+2. [Pretraining and scaling](pretraining-and-scaling/index.qmd): tokenization, training data, the training objective and optimisers at scale, mixed precision, and scaling laws.
+3. [Hardware and parallelism](hardware-and-parallelism/index.qmd): the memory hierarchy and the roofline model, FLOP and memory accounting, FlashAttention, and data, tensor, pipeline and sequence parallelism.
+4. [Inference and decoding](inference-and-decoding/index.qmd): prefill and decode, the KV cache, sampling methods, constrained decoding, batching and speculative decoding.
+5. [Quantization and compression](quantization-and-compression/index.qmd): number formats, quantization and its error, post-training methods, quantization-aware training, pruning and distillation.
+6. [Fine-tuning](fine-tuning/index.qmd): in-context learning, full fine-tuning, parameter-efficient methods such as LoRA, QLoRA, forgetting and model merging.
+7. [Post-training and alignment](post-training-and-alignment/index.qmd): supervised fine-tuning, reward models, RLHF with PPO, DPO and its relatives, and RLAIF.
+8. [Reasoning and test-time compute](reasoning-and-test-time-compute/index.qmd): chain of thought, self-consistency, search with verifiers, process and outcome rewards, GRPO and test-time scaling.
+9. [Retrieval and memory](retrieval-and-memory/index.qmd): embedding models, approximate nearest-neighbour search, retrieval-augmented generation and memory.
+10. [Agents](agents/index.qmd): the tool-calling loop, structured outputs, planning and reflection, multi-agent patterns and tool protocols.
+11. [Vision-language models](vision-language-models/index.qmd): vision transformers, contrastive image-text pretraining, connecting encoders to language models and multimodal tokens.
+12. [Diffusion and flow models](diffusion-and-flow-models/index.qmd): DDPM, score matching, DDIM, guidance, latent diffusion, flow matching and diffusion transformers.
+13. [Evaluation](evaluation/index.qmd): metrics for generated text, benchmarks and contamination, LLM-as-judge, calibration and the limits of evaluation.
+14. [Safety and interpretability](safety-and-interpretability/index.qmd): hallucination, red-teaming and jailbreaks, bias and privacy, probing, circuits and sparse autoencoders.
+
+Each chapter sets out definitions and results, works through examples, and gives exercises to try. Results with a
+published proof, such as the optimal policy of DPO or the variational bound of a diffusion model, are stated as
+theorems and proved. Examples and solutions are computed by code that runs on small open models. What a model is as a
+statistical object, the transformer block itself and reinforcement learning are the subject of
+[Fundamentals of Machine Learning](../fundamentals-of-machine-learning/index.qmd), to which the chapters link; how
+these models are served and composed into larger systems is the subject of the ML, LLM and agent systems chapter of
+[System Design](../system-design/index.qmd).
+
+::: {.start-reading}
+The chapters are listed in reading order in the sidebar, followed by the [glossary](glossary/index.qmd). [Start with the notation →](notation/index.qmd)
+:::
+
+## Prerequisites
+
+The chapters assume the following chapters of the other tutorials, and link to them where a result is used:
+
+- [Supervised learning](../fundamentals-of-machine-learning/supervised-learning/index.qmd) in Fundamentals of Machine
+  Learning: neural networks, backpropagation, attention, the transformer and language modelling.
+- [Reinforcement learning](../fundamentals-of-machine-learning/reinforcement-learning/index.qmd) in Fundamentals of
+  Machine Learning: policies, policy gradients and learning from human feedback.
+- [Fundamentals of Mathematics for Machine Learning](../fundamentals-of-mathematics-for-machine-learning/index.qmd):
+  linear algebra, probability and optimisation.
+
+## Software
+
+Every computation is written with [scikit-ai](https://github.com/georgedouzas/scikit-ai) 0.3.0, which wraps generative
+models as scikit-learn estimators, on CPU [PyTorch](https://pytorch.org) 2.15.0 and
+[Transformers](https://huggingface.co/docs/transformers) 5.24.1. The models are small open models at pinned revisions,
+so every recorded output can be reproduced offline on a laptop:
+
+- [GPT-2](https://huggingface.co/openai-community/gpt2) (124M parameters) and
+  [SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M) with its instruction-tuned version, for text;
+- [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2), for text embeddings;
+- [CLIP ViT-B/32](https://huggingface.co/openai/clip-vit-base-patch32) and
+  [SmolVLM-256M-Instruct](https://huggingface.co/HuggingFaceTB/SmolVLM-256M-Instruct), for images and text;
+- [DDPM CIFAR-10](https://huggingface.co/google/ddpm-cifar10-32), for diffusion.
+
+Sampling uses fixed seeds. Code that needs more than a laptop, such as training across many accelerators, is shown as
+illustrative code: it is marked as not run, and it has no recorded output.
+
+This tutorial has its own [glossary](glossary/index.qmd).

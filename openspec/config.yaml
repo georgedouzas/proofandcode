@@ -4,12 +4,15 @@ context: |
   This repo is a Quarto website of long-form tutorials, one folder per tutorial
   at the repo root, each holding all its own artifacts: fundamentals-of-mathematics-for-physicists,
   fundamentals-of-theoretical-physics, kaluza-klein-theories, fundamentals-of-machine-learning,
-  fundamentals-of-mathematics-for-machine-learning, complexity-science, and system-design. The
+  fundamentals-of-mathematics-for-machine-learning, fundamentals-of-ai, complexity-science, and
+  system-design. The
   tutorials moved here from the
   blog repo; older changes may say "the blog" or "the site" for this website.
   Changes named physics-tutorials-* and the specs bibliography, document-build,
   figure-generation, result-verification, tutorial-content and physics-tutorials belong to
   the three physics tutorials; ml-tutorials to the two machine learning ones; the change
+  fundamentals-of-ai-tutorial and the spec ai-tutorial to fundamentals-of-ai, whose code runs in .venv-ai
+  through scikit-ai only; the change
   complexity-and-system-design-tutorials and the specs complexity-science-tutorial,
   system-design-tutorial and tutorial-software to complexity-science and system-design, whose
   software profiles are in <tutorial>/_software.yml. Older paths

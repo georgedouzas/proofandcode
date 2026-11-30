@@ -1,0 +1,9 @@
+---
+pagetitle: "Safety and interpretability"
+---
+
+# Safety and interpretability {#sec-safety-and-interpretability}
+
+This chapter is in preparation.
+
+<!-- Planned: hallucination, red-teaming and jailbreaks, bias and privacy, probing, circuits and sparse autoencoders. Sections, sources and blocking scikit-ai issues: openspec/coverage/fundamentals-of-ai.md -->

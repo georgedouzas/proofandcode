@@ -67,7 +67,7 @@
 
 ## 4. Scaffolding (D1, D9)
 
-- [ ] 4.1 Create `fundamentals-of-ai/` from `openspec/templates/tutorial-index.qmd`, with:
+- [x] 4.1 Create `fundamentals-of-ai/` from `openspec/templates/tutorial-index.qmd`, with:
   - `_metadata.yml` and `cover.svg`;
   - `index.qmd`, with categories, `order: 6`, prerequisites linked, and a software section naming the pinned versions
     and models;
@@ -76,13 +76,13 @@
 
   Verify: `quarto render fundamentals-of-ai` has no WARNING or ERROR, and the sidebar lists notation, the chapters as
   planned, and the glossary.
-- [ ] 4.2 Add the sidebar to `_quarto.yml`. Set Complexity Science to `order: 7` and System Design to `order: 8`. Add
+- [x] 4.2 Add the sidebar to `_quarto.yml`. Set Complexity Science to `order: 7` and System Design to `order: 8`. Add
   the card to the Machine learning track of the root `index.qmd`. Add Artificial Intelligence to the broad topics in
   `_includes/topics.html`. Verify: on the rendered home page, the Machine learning track lists three tutorials in
   order, and the Artificial Intelligence chip filters to this tutorial and any other carrying the topic.
-- [ ] 4.3 Create `_notation/ai.qmd`, included by the tutorial's notation page, with a conventions section. Verify: the
+- [x] 4.3 Create `_notation/ai.qmd`, included by the tutorial's notation page, with a conventions section. Verify: the
   notation page renders and lists the table.
-- [ ] 4.4 Add `fundamentals-of-ai` to the tutorial list in the context of `openspec/config.yaml`. Verify: `openspec
+- [x] 4.4 Add `fundamentals-of-ai` to the tutorial list in the context of `openspec/config.yaml`. Verify: `openspec
   context --json` shows it.
 
 ## 5. Pilot (D8)

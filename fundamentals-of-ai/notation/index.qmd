@@ -1,0 +1,45 @@
+---
+body-classes: notation-page
+pagetitle: "Notation"
+---
+
+# Notation {#sec-fundamentals-of-ai-notation}
+
+This page fixes the notation of the whole tutorial. The tables are shared with the other tutorials of the site, so a
+symbol means the same thing here as in
+[Fundamentals of Mathematics for Machine Learning](../../fundamentals-of-mathematics-for-machine-learning/index.qmd) and
+[Fundamentals of Machine Learning](../../fundamentals-of-machine-learning/index.qmd). The chapters follow this notation
+whatever notation their sources use; where a chapter quotes a source's convention, it says so and names the source.
+The last section lists what is particular to this tutorial.
+
+## Sets and logic
+
+{{< include ../../_notation/sets-logic.qmd >}}
+
+## Linear algebra
+
+{{< include ../../_notation/linear-algebra.qmd >}}
+
+## Probability and statistics
+
+{{< include ../../_notation/probability-statistics.qmd >}}
+
+## Learning
+
+{{< include ../../_notation/learning.qmd >}}
+
+## Generative models
+
+{{< include ../../_notation/ai.qmd >}}
+
+## Conventions specific to this tutorial {#sec-fundamentals-of-ai-conventions}
+
+These symbols depart from the shared tables, or have two meanings that meet in this tutorial.
+
+| Symbol | Meaning |
+|---|---|
+| $n$, $d$ | sequence length and model width, as in the transformer section of Fundamentals of Machine Learning. In the shared learning table they are the sample size and the number of features; the chapters write a sample size as $n_{\text{train}}$ where both appear |
+| $D$ | number of layers, as in Fundamentals of Machine Learning. In scaling laws, $N$ and $D$ are the parameter and token counts of Kaplan and Hoffmann; there the depth is written $n_{\text{layer}}$ |
+| $\beta$, $\beta_t$ | without an index, the KL strength of post-training (DPO, RLHF); with a step index, the diffusion noise schedule |
+| $k$ | number of experts per token, or the $k$ of top-$k$ sampling and retrieval; the chapter says which |
+| $\alpha$ | scaling of a LoRA update, $\Delta\mathbf W \cdot \alpha / r$; $\alpha_t$ with a step index belongs to the diffusion schedule |

@@ -1,0 +1,9 @@
+---
+pagetitle: "Agents"
+---
+
+# Agents {#sec-agents}
+
+This chapter is in preparation.
+
+<!-- Planned: the tool-calling loop, structured outputs, planning and reflection, multi-agent patterns and tool protocols. Sections, sources and blocking scikit-ai issues: openspec/coverage/fundamentals-of-ai.md -->

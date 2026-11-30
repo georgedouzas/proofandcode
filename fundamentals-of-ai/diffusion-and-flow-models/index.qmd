@@ -1,0 +1,9 @@
+---
+pagetitle: "Diffusion and flow models"
+---
+
+# Diffusion and flow models {#sec-diffusion-and-flow-models}
+
+This chapter is in preparation.
+
+<!-- Planned: DDPM, score matching, DDIM, guidance, latent diffusion, flow matching and diffusion transformers. Sections, sources and blocking scikit-ai issues: openspec/coverage/fundamentals-of-ai.md -->

@@ -21,6 +21,7 @@ listing:
     contents:
       - fundamentals-of-mathematics-for-machine-learning/index.qmd
       - fundamentals-of-machine-learning/index.qmd
+      - fundamentals-of-ai/index.qmd
     sort: ["order"]
     type: grid
     fields: [title, description, image]
@@ -65,7 +66,7 @@ The mathematics for physicists, then theoretical physics, then Kaluza-Klein theo
 
 ## Machine learning {#track-machine-learning}
 
-The mathematics for machine learning, read alongside machine learning.
+The mathematics for machine learning, read alongside machine learning, then the fundamentals of AI.
 
 ::: {#machine-learning}
 :::

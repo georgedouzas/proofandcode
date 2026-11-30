@@ -1,0 +1,9 @@
+---
+pagetitle: "Retrieval and memory"
+---
+
+# Retrieval and memory {#sec-retrieval-and-memory}
+
+This chapter is in preparation.
+
+<!-- Planned: embedding models, approximate nearest-neighbour search, retrieval-augmented generation and memory. Sections, sources and blocking scikit-ai issues: openspec/coverage/fundamentals-of-ai.md -->

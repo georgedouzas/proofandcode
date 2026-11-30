@@ -513,6 +513,16 @@ Read on 2026-11-30 from `gh issue list -R georgedouzas/scikit-ai --state all` (i
 | 13 | evaluation | scorers with `cross_validate`, `GridSearchCV`; `TextClassifier.predict_proba`; `ImageEmbedder` (FID features) | #17 scorers (exact match, F1, ROUGE-L, embedding similarity, LLM-as-judge); #12 log-probabilities (perplexity, calibration) | none found |
 | 14 | safety-and-interpretability | a model-inspection component; scikit-learn probes in a `Pipeline`; `moderator` preset (available now) | #21 hidden states, attention weights, logits (probing, logit lens, induction heads) | Training a sparse autoencoder on activations (§6); gradients with respect to input tokens for adversarial suffixes (§3, illustrative) |
 
+**Filed 2026-11-30.** The fifteen gaps of the last column are now issues, all labelled `enhancement`: #33 SSM layers,
+#34 RoPE scaling and context extension (modern-architectures); #35 deduplication and filtering (pretraining-and-scaling);
+#36 multi-device training, #37 attention implementation, activation checkpointing and gradient accumulation
+(hardware-and-parallelism); #38 batched generation, continuous batching and paged KV cache (inference-and-decoding);
+#39 quantization-aware training (quantization-and-compression); #40 adapters, prefix and prompt tuning, DoRA
+(fine-tuning); #41 IPO and other DPO-family losses (post-training-and-alignment); #42 process reward models
+(reasoning-and-test-time-compute); #43 multi-agent orchestration (agents); #44 VAE encode and decode, #45 ControlNet
+(diffusion-and-flow-models); #46 sparse autoencoders, #47 gradients with respect to input tokens
+(safety-and-interpretability).
+
 ## Prerequisites from other tutorials
 
 "FML" is Fundamentals of Machine Learning; "ML maths" is Fundamentals of Mathematics for Machine Learning.
@@ -543,5 +553,5 @@ Read on 2026-11-30 from `gh issue list -R georgedouzas/scikit-ai --state all` (i
   the library untouched; re-run `zotero_get_pdf_outline` on the six books if a check through the MCP tools is wanted.
 - **Sources to approve:** 27 D6 papers missing from the library, 6 D6 papers in the library without a PDF, and 83
   additions (A1-A83), all in `openspec/changes/fundamentals-of-ai-tutorial/references-proposal.md`.
-- **scikit-ai:** the "Gaps with no issue yet" column lists sixteen features, in eleven chapters, that no open issue covers. Each needs an issue,
-  worded on its own terms (D4a), before the affected block is written.
+- **scikit-ai:** the fifteen gaps of the "Gaps with no issue yet" column were filed on 2026-11-30 as #33-#47 (see
+  the note under the scikit-ai table).

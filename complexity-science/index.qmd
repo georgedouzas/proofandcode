@@ -3,7 +3,7 @@ title: "Complexity Science"
 description: "How collective behaviour emerges from simple interacting parts, from chaos and networks to criticality and information"
 image: "cover.svg"
 categories: [Complexity Science, Nonlinear Dynamics, Chaos, Fractals, Stochastic Processes, Phase Transitions, Cellular Automata, Pattern Formation, Networks, Self-Organized Criticality, Synchronization, Agent-Based Modelling, Evolutionary Game Theory, Information Theory, Time Series]
-order: 6
+order: 7
 ---
 
 This tutorial covers the science of complex systems: systems of many interacting parts whose collective behaviour is

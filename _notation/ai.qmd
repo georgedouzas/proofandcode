@@ -1,0 +1,22 @@
+### Symbols for generative models
+
+| Symbol | Meaning |
+|---|---|
+| $\mathcal V$, $V$ | vocabulary of a tokenizer and its size |
+| $x_{1:n} = (x_1, \dots, x_n)$ | sequence of $n$ tokens; $x_{<t}$ is the prefix before position $t$ |
+| $p_{\boldsymbol\theta}(x_t \mid x_{<t})$ | next-token distribution of a language model with parameters $\boldsymbol\theta$ |
+| $\mathbf z_t \in \mathbb R^V$ | logits at position $t$ |
+| $d$, $d_{\text{ff}}$ | model (residual-stream) width and feed-forward width |
+| $h$, $h_{\text{kv}}$, $d_k$ | number of query heads, of key-value heads, and the head dimension $d_k = d/h$ |
+| $\mathbf h_t^{(l)}$ | residual-stream vector at position $t$ after layer $l$ |
+| $N$, $C$ | number of parameters, training compute in floating-point operations |
+| $E$, $k$ | number of experts of a mixture-of-experts layer and the number routed per token |
+| $B$ | batch size, in sequences |
+| $M_{\text{KV}}$ | size of the key-value cache, in bytes |
+| $\tau$ | sampling temperature |
+| $s$, $z$ | scale and zero point of a quantizer |
+| $r$ | rank of a low-rank (LoRA) update $\Delta\mathbf W = \mathbf B\mathbf A$ |
+| $\pi_{\text{ref}}$, $r_\phi$, $\beta$ | reference policy, reward model, and the strength of the KL penalty in post-training |
+| $\beta_t$, $\alpha_t = 1 - \beta_t$, $\bar\alpha_t = \prod_{s \le t} \alpha_s$ | noise schedule of a diffusion model with $T$ steps |
+| $\boldsymbol\epsilon_{\boldsymbol\theta}(\mathbf x_t, t)$ | noise predicted by a diffusion model at step $t$ |
+| $\mathbf v_{\boldsymbol\theta}(\mathbf x, t)$ | velocity field of a flow-matching model |

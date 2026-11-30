@@ -1,0 +1,9 @@
+---
+pagetitle: "Fine-tuning"
+---
+
+# Fine-tuning {#sec-fine-tuning}
+
+This chapter is in preparation.
+
+<!-- Planned: in-context learning, full fine-tuning, parameter-efficient methods such as LoRA, QLoRA, forgetting and model merging. Sections, sources and blocking scikit-ai issues: openspec/coverage/fundamentals-of-ai.md -->

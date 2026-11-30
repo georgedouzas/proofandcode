@@ -1,0 +1,9 @@
+---
+pagetitle: "Modern architectures"
+---
+
+# Modern architectures {#sec-modern-architectures}
+
+This chapter is in preparation.
+
+<!-- Planned: the decoder-only transformer, normalisation, positional encodings, attention variants, mixture of experts, state-space models and long context. Sections, sources and blocking scikit-ai issues: openspec/coverage/fundamentals-of-ai.md -->

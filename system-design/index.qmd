@@ -3,7 +3,7 @@ title: "System Design"
 description: "How large software systems are designed, from estimates and the web stack to replication, consensus, streams and case studies"
 image: "cover.svg"
 categories: [Computer Science, System Design, Distributed Systems, Queueing Theory, Databases, Consensus, Caching, Stream Processing, Software Architecture, Reliability Engineering]
-order: 7
+order: 8
 ---
 
 This tutorial covers the design of large software systems: services that must stay fast, correct and available while
