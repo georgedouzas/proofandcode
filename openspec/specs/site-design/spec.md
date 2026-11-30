@@ -35,17 +35,18 @@ have a contrast ratio of at least 4.5:1 against the page background and the bloc
 - **THEN** every ratio is at least 4.5:1
 
 ### Requirement: Table of contents and search
-Every chapter SHALL show an "On this page" table of contents on the right listing its parts and sections (heading
-levels 2 and 3), and the site SHALL offer a full-text search from the navbar. The chapter title SHALL NOT appear as an
-entry of the table of contents.
+Every chapter page and section page SHALL show an "On this page" table of contents on the right. It SHALL list the
+page's headings at levels 2 and 3: the units of a section page, and the sections of a chapter page. The page title SHALL
+NOT appear as an entry. The navbar SHALL offer the site search described by the `site-search` capability.
 
 #### Scenario: Navigating a long chapter
-- **WHEN** a reader opens the gauge theories chapter on a wide screen
-- **THEN** an "On this page" list of its parts and sections is shown on the right and highlights the section being read, and the navbar has a search box
+- **WHEN** a reader opens a section page of the gauge theories chapter on a wide screen
+- **THEN** an "On this page" list of the section's units is shown on the right and highlights the unit being read, and
+  the navbar has a search box
 
 #### Scenario: Title not repeated
-- **WHEN** a reader opens a chapter whose first part has the same name as the chapter
-- **THEN** that name appears once in the table of contents, as the part, and the chapter title is not listed
+- **WHEN** a reader opens a section page whose first unit has the same name as the section
+- **THEN** that name appears once in the table of contents, as the unit, and the page title is not listed
 
 ### Requirement: One sidebar per tutorial
 Each page of a tutorial SHALL show a sidebar headed by the tutorial's name that lists only that tutorial's overview,
@@ -178,3 +179,17 @@ A tutorial's categories SHALL feed the home page's topic filter and SHALL NOT be
 #### Scenario: Opening a landing page
 - **WHEN** a reader opens the theoretical physics landing page
 - **THEN** its title block shows the title and subtitle and no topic chips
+
+### Requirement: Chapters expand to their sections in the sidebar
+In a tutorial's sidebar, each written chapter SHALL be a collapsible entry whose title links to the chapter page and
+which expands to the chapter's section pages in reading order. The chapter of the current page SHALL be expanded and
+the others collapsed. Planned chapters SHALL stay single entries.
+
+#### Scenario: Reader is in a section
+- **WHEN** a reader views a section page of Fundamentals of Theoretical Physics
+- **THEN** the sidebar shows the current chapter expanded to its sections with the current section marked, the other
+  chapters collapsed, and the previous and next links lead to the neighbouring sections
+
+#### Scenario: A planned chapter
+- **WHEN** the sidebar lists a planned chapter
+- **THEN** it is a single entry with its "planned" badge and nothing to expand

@@ -26,19 +26,19 @@
 ## 5. Page weight and caching
 
 - [x] 5.1 Add `_filters/check_page_weight.py` and run it in `publish.yml` before deploying (D9); verify it fails on a copy of today's `_site` naming Differential geometry and passes on the split site
-- [ ] 5.2 Add the `_headers` file and list it in the project's `resources` (D9); verify it is in `_site/` after a render and, under `wrangler pages dev`, that `/site_libs/…` responses carry `Cache-Control: private, max-age=86400`
+- [x] 5.2 Add the `_headers` file and list it in the project's `resources` (D9); verify it is in `_site/` after a render and, under `wrangler pages dev`, that `/site_libs/…` responses carry `Cache-Control: private, max-age=86400`
 
 ## 6. Whole-site checks
 
 - [x] 6.1 Add a link check over `_site` (every internal `href` and `#anchor` resolves to a file and an id) and run it; verify it reports no broken link
 - [x] 6.2 Verify the old-anchor forwarding: open `differential-geometry/index.html#thm-…` and `#sec-metrics` locally and land on the section pages at the label
-- [ ] 6.3 Measure the largest section page (size, time until the page is usable on a throttled connection) and record it in `verification.md`; if any page still exceeds 2 MB, split that section by hand at a `###` boundary and re-run 3.5 and 6.1
+- [x] 6.3 Measure the largest section page (size, time until the page is usable on a throttled connection) and record it in `verification.md`; if any page still exceeds 2 MB, split that section by hand at a `###` boundary and re-run 3.5 and 6.1
 
 ## 7. Publish and verify
 
-- [ ] 7.1 Update `README.md` (layout of a chapter folder, the split templates, local search with Pagefind, no R2) and `openspec/specs/site-hosting/spec.md`'s Purpose after sync (it mentions the per-file limit workaround); verify by reading
-- [ ] 7.2 After the owner asks to merge, watch the publish run; verify it succeeds, record its duration, and check unauthenticated curls of a section page, a Pagefind fragment and `/search.json` (now 404 behind the login, i.e. 302) all return 302 to the Access login; record in `verification.md`
-- [ ] 7.3 Signed in, verify on https://proofandcode.dev/ that a section page opens quickly, search returns a deep term, and an old chapter anchor forwards; record in `verification.md`
+- [x] 7.1 Update `README.md` (layout of a chapter folder, the split templates, local search with Pagefind, no R2) and `openspec/specs/site-hosting/spec.md`'s Purpose after sync (it mentions the per-file limit workaround); verify by reading
+- [x] 7.2 After the owner asks to merge, watch the publish run; verify it succeeds, record its duration, and check unauthenticated curls of a section page, a Pagefind fragment and `/search.json` (now 404 behind the login, i.e. 302) all return 302 to the Access login; record in `verification.md`
+- [x] 7.3 Signed in, verify on https://proofandcode.dev/ that a section page opens quickly, search returns a deep term, and an old chapter anchor forwards; record in `verification.md`
 - [x] 7.4 Add a note to `fundamentals-of-ai-tutorial` and `fundamentals-of-software-engineering-tutorial` designs that chapters use the chapter and section templates; verify `openspec validate` passes for both
 
 ## Workflow follow-up

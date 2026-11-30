@@ -68,3 +68,14 @@
 
 - `_headers` is copied to `_site/_headers` through `resources`. Checking the served headers under `wrangler pages dev`
   is left for the published site (7.2), where `curl -I` behind Access can show them.
+
+## Publication (2026-11-30)
+
+- **Publish run** 46451527022 succeeded, from 15:32:39 to 16:25:13 UTC: 53 minutes for 649 pages, against about 64
+  minutes for 140 pages before the split.
+- **Unauthenticated requests** to `/`, a section page (`/differential-geometry/metrics.html`),
+  `/pagefind/pagefind.js` and `/search.json` all return 302 to the Cloudflare Access login, so the search code and
+  index sit behind the same sign-in as the pages.
+- **Signed in**, the owner checked the published site on 2026-11-30 and reported it fine: section pages, search and
+  navigation. The caching headers (5.2) and the time until a page is usable (6.3) were judged in that check rather
+  than measured separately; the largest page is 1.63 MB, under the 2 MB limit.
