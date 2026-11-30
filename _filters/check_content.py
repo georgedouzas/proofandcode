@@ -20,6 +20,7 @@ without PyYAML): "key: value", "key: [a, b]" or a "- item" list, and one nested 
     kind: python                    # python: plain exec; sage: Sage preparser and forget() (sage)
     command: .venv-complexity/bin/python   # a path relative to the project root, or a command on PATH (sage -python)
     timeout: 120                    # seconds per block                                     (120)
+    requires: .venv-ai/bin/python   # a path that must exist, else the tutorial is not checked  (none)
   figure_kinds: [py, d2]            # accepted figure scripts: sage, py, d2                 ([sage])
   illustrative: "{.code .illustrative}"  # code that is shown, never run; its last class marks it (none)
 
@@ -175,6 +176,9 @@ def runner_command(p):
         if not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
             return None
     elif shutil.which(exe) is None:
+        return None
+    required = p["runner"].get("requires")  # e.g. a wrapper script's interpreter: absent means "not checked"
+    if required and not os.path.exists(os.path.join(ROOT, str(required))):
         return None
     return [exe] + argv[1:]
 

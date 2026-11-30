@@ -23595,7 +23595,7 @@
 "thm-ysu-highest-weight": {"post": "fundamentals-of-mathematics-for-physicists", "page": "lie-groups-algebras/young-sun.html", "text": "Theorem 1 of Young tableaux and representations of su(N)"},
 "thm-ysu-products": {"post": "fundamentals-of-mathematics-for-physicists", "page": "lie-groups-algebras/young-sun.html", "text": "Theorem 3 of Young tableaux and representations of su(N)"}
 }},
-"machine-learning": {"tutorials": ["fundamentals-of-mathematics-for-machine-learning", "fundamentals-of-machine-learning"], "labels": {
+"machine-learning": {"tutorials": ["fundamentals-of-mathematics-for-machine-learning", "fundamentals-of-machine-learning", "fundamentals-of-ai"], "labels": {
 "def-agnostic-pac": {"post": "fundamentals-of-machine-learning", "page": "foundations-of-learning-theory/computational-learning.html", "text": "Definition 5 of Computational Learning Theory"},
 "def-app-eigenvector": {"post": "fundamentals-of-mathematics-for-machine-learning", "page": "appendices-and-technical-background/linear-algebra-recap.html", "text": "Definition 6 of Linear Algebra Recap"},
 "def-app-independence-basis": {"post": "fundamentals-of-mathematics-for-machine-learning", "page": "appendices-and-technical-background/linear-algebra-recap.html", "text": "Definition 3 of Linear Algebra Recap"},

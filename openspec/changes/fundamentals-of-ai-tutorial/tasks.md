@@ -18,7 +18,7 @@
 
 ## 2. Software (D4, D5)
 
-- [ ] 2.1 Create `.venv-ai`: Python 3.12, `scikit-ai[hf]` at a pinned release, CPU `torch`, `transformers`, `tokenizers`, `safetensors`,
+- [x] 2.1 Create `.venv-ai`: Python 3.12, `scikit-ai[hf]` at a pinned release, CPU `torch`, `transformers`, `tokenizers`, `safetensors`,
   `huggingface_hub`, `peft`, `diffusers`, `accelerate`, NumPy, matplotlib. Write `fundamentals-of-ai/requirements.lock`
   and a one-line setup command in `README.md`. Verify: the environment builds from the lock file, and `import skai, torch,
   transformers, peft, diffusers` succeeds; a `TextToTextGenerator` with a small pinned model answers offline.
@@ -27,7 +27,7 @@
   `fundamentals-of-ai/_software.yml` with the Python profile of D4 and that runner. Verify: a sample chapter block run
   by `check_content.py --run` prints its output, and a missing environment reports "not checked" for this tutorial
   only.
-- [ ] 2.3 Write `fundamentals-of-ai/models.lock` with the initial models of D5 (repo id, revision hash, licence,
+- [x] 2.3 Write `fundamentals-of-ai/models.lock` with the initial models of D5 (repo id, revision hash, licence,
   size) and `fundamentals-of-ai/prefetch_models.py`. Add `*.safetensors`, `*.bin` and `*.gguf` to `.gitignore`.
   Verify:
   - after prefetching, each model loads offline at its pinned revision in under 60 s;
@@ -41,7 +41,7 @@
   it waits on. When an issue is released, bump the pin and write the blocked blocks. Verify: every block a chapter's
   report names as blocked has an issue number in the table, and `grep -rE "import (torch|transformers|peft|diffusers)"
   fundamentals-of-ai` finds nothing.
-- [ ] 2.4 Add `fundamentals-of-ai` to the `machine-learning` group of `_filters/harvest.py`. Verify: `harvest.py`
+- [x] 2.4 Add `fundamentals-of-ai` to the `machine-learning` group of `_filters/harvest.py`. Verify: `harvest.py`
   reports no problems.
 
 ## 3. Sources and coverage (D6, D7)

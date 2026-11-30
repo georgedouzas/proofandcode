@@ -52,3 +52,8 @@ _*.local
 
 # Wrangler local state (pages dev, local R2)
 .wrangler/
+
+# Model weights of Fundamentals of AI live in HF_HOME, never in the repository (openspec fundamentals-of-ai-tutorial, D5)
+*.safetensors
+*.bin
+*.gguf
