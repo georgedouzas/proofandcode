@@ -64,6 +64,9 @@
   keys, bib entries in `references/references.bib` (with `zotero` and `zoteropdf`), and `tutorial-reading-note` child
   notes. Rebuild the semantic index incrementally (`update-db --fulltext --no-openai-batch` on a checkpointed copy).
   Verify: each new key resolves with `zotero_search_by_citation_key`, and a topic search finds the new papers.
+  Progress 2026-11-30: 88 papers added (27 D6 + 61 rated A), each verified in a sqlite copy (Publications, tags,
+  one PDF on disk); 88 bib entries; keys resolve; index rebuilt (25,421 documents). Left: the reading notes, written
+  with each chapter, and a topic search after the MCP server is reconnected.
 - [x] 3.4 The owner approves the chapter list. Record any rejected proposals with their reasons, and update the
   `ai-tutorial` chapter requirement if the list differs from D7. Verify: the record states the approval date and the
   final ordered list.
