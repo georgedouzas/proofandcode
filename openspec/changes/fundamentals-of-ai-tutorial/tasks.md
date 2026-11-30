@@ -22,11 +22,14 @@
   `huggingface_hub`, `peft`, `diffusers`, `accelerate`, NumPy, matplotlib. Write `fundamentals-of-ai/requirements.lock`
   and a one-line setup command in `README.md`. Verify: the environment builds from the lock file, and `import skai, torch,
   transformers, peft, diffusers` succeeds; a `TextToTextGenerator` with a small pinned model answers offline.
-- [ ] 2.2 Write `fundamentals-of-ai/_run.sh`. It sets `HF_HOME` (default `~/.cache/tutorials-hf`),
+- [x] 2.2 Write `fundamentals-of-ai/_run.sh`. It sets `HF_HOME` (default `~/.cache/tutorials-hf`),
   `HF_HUB_OFFLINE=1`, `TOKENIZERS_PARALLELISM=false` and a fixed thread count, then runs `.venv-ai/bin/python`. Write
   `fundamentals-of-ai/_software.yml` with the Python profile of D4 and that runner. Verify: a sample chapter block run
   by `check_content.py --run` prints its output, and a missing environment reports "not checked" for this tutorial
   only.
+  Done 2026-11-30: a SmolLM2-135M-Instruct block ran and its output was recorded; with `.venv-ai` moved away the
+  checker reported "fundamentals-of-ai: not checked (environment missing)". Rerunning showed different output:
+  scikit-ai bug #49 (`random_state` ignored); base models fail without a chat template: #48.
 - [x] 2.3 Write `fundamentals-of-ai/models.lock` with the initial models of D5 (repo id, revision hash, licence,
   size) and `fundamentals-of-ai/prefetch_models.py`. Add `*.safetensors`, `*.bin` and `*.gguf` to `.gitignore`.
   Verify:

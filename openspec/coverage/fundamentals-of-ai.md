@@ -495,6 +495,10 @@ Read on 2026-11-30 from `gh issue list -R georgedouzas/scikit-ai --state all` (i
 
 **#9 (pinned revisions and offline runs) blocks every chapter's Run blocks**, since D5 requires pinned revisions and
 `HF_HUB_OFFLINE=1`; it is not repeated per row.
+Two more, found on 2026-11-30 while checking the runner, also block across chapters: **#49** (bug: `random_state`
+is ignored by `TextToTextGenerator` on `HFBackend`, so recorded outputs do not reproduce) blocks every block that
+generates text, and **#48** (raw-text completion for base models without a chat template) blocks every block that
+generates with GPT-2 or SmolLM2-135M base.
 
 | # | Chapter | Components it will use | Open issues its blocks wait on | Gaps with no issue yet (to file before the block is written; not filed by this task) |
 |---|---|---|---|---|
