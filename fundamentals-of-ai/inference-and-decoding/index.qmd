@@ -1,0 +1,9 @@
+---
+pagetitle: "Inference and decoding"
+---
+
+# Inference and decoding {#sec-inference-and-decoding}
+
+This chapter is in preparation.
+
+<!-- Planned: prefill and decode, the KV cache, sampling methods, constrained decoding, batching and speculative decoding. Sections, sources and blocking scikit-ai issues: openspec/coverage/fundamentals-of-ai.md -->

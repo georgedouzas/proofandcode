@@ -18,7 +18,8 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 GROUPS = {
     "physics": ["fundamentals-of-mathematics-for-physicists", "fundamentals-of-theoretical-physics", "kaluza-klein-theories"],
-    "machine-learning": ["fundamentals-of-mathematics-for-machine-learning", "fundamentals-of-machine-learning"],
+    "machine-learning": ["fundamentals-of-mathematics-for-machine-learning", "fundamentals-of-machine-learning",
+                         "fundamentals-of-ai"],
     "systems": ["complexity-science", "system-design"],
 }
 KINDS = {"def": "Definition", "thm": "Theorem", "lem": "Lemma", "cor": "Corollary", "prp": "Proposition",

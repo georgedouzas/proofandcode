@@ -1,0 +1,2248 @@
+---
+pagetitle: "Long context"
+---
+
+# Long context {#sec-long-context}
+
+A language model is trained on sequences of a fixed maximal length, its context window, and is then asked to read
+longer ones: long documents, long conversations, whole code bases, many retrieved passages. Kamath et al. trace how the
+context windows of deployed models grew from a few thousand to more than a hundred thousand tokens
+[@kamathLargeLanguageModels2024, Sec. 10.2.2], and Sanseviero et al. list the three problems that a long input raises:
+more memory, slower generation because attention is quadratic, and a quality that degrades because "models were not
+trained on such long contexts" [@sansevieroHandsOnGenerativeAI2025, Ch. 10, "Long Contexts"]. This section is about the
+third problem, which is a question about positions. It defines length extrapolation, shows why learned absolute
+positions and rotary encodings (@def-pos-rope) fail at it, proves the window property that lets ALiBi (@def-pos-alibi)
+extrapolate, and studies position interpolation [@chenExtendingContextWindow2023], whose interpolation bound is the
+main theorem. The section ends with the cost of a long context and with an empirical limit on how well long contexts
+are used.
+
+Throughout, positions are indexed from $0$, a query at position $t$ attends to keys at positions $u \le t$, and
+$s = t - u \ge 0$ is their relative distance. A rotary encoding with head dimension $d_k$ and base $b$ uses the
+frequencies $\theta_c = b^{-2c/d_k}$, $c = 0, \dots, d_k/2 - 1$, as in @def-pos-rope; most examples take $b = 10^4$.
+
+For more on this topic, see @kamathLargeLanguageModels2024 [Sec. 10.2.2], @sansevieroHandsOnGenerativeAI2025
+[Ch. 10, "Long Contexts"], @pressTrainShortTest2021 and @chenExtendingContextWindow2023.
+
+## Length extrapolation
+
+Press, Smith and Lewis made precise a question that Vaswani et al. had left as a hope: can a transformer trained on
+sequences of length $L$ be used on longer ones [@pressTrainShortTest2021, Sec. 1]? Their definition compares the loss at
+the training length with the loss at longer lengths, and it separates two things that are easy to confuse: running the
+model on a longer input, which is always possible for an encoding that accepts any position, and running it well.
+
+:::: {.statement-box}
+::: {#def-lng-length-extrapolation}
+#### Length extrapolation
+
+Let a language model be trained with the next-token objective (@def-sup-language-modeling-objective) on sequences of at
+most $L$ tokens; $L$ is its **training context length**. Running the unchanged model on a sequence of $n > L$ tokens is
+**length extrapolation**. In such a sequence the absolute positions $L, \dots, n-1$ and the relative distances
+$s \in \{L, \dots, n-1\}$ between a query and a key occur in no training sequence; they are **unseen positions**. The
+model **extrapolates to length $L' > L$** if, for every $n$ with $L \le n \le L'$, its mean next-token loss on sequences of
+length $n$ is at most its mean loss on sequences of length $L$.
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example counts unseen positions in the simplest case, one sequence slightly longer than the training length.
+It shows that absolute positions and relative distances become unseen at the same index.
+
+::: {#exm-lng-count-unseen}
+#### Unseen positions in one long sequence
+
+A model trained with $L = 2048$ reads a sequence of $n = 3000$ tokens. The absolute positions $2048, \dots, 2999$, that
+is $952$ of them, never occurred in training, and neither did the relative distances $2048, \dots, 2999$; the largest
+distance seen in training is $L - 1 = 2047$.
+:::
+
+Unseen relative distances do not affect every query: a query only meets distances up to its own position. The second
+example counts the queries that meet at least one unseen distance.
+
+::: {#exm-lng-unseen-queries}
+#### Which queries meet an unseen distance
+
+The query at position $t$ meets the distances $0, \dots, t$, so it meets an unseen one exactly when $t \ge L$. In a
+sequence of $n$ tokens the share of such queries is $(n - L)/n$; at $n = 2L$ it is one half. Press et al. use this count to
+explain why their models are best at about twice the training length: beyond $2L$, "less than half of the predictions
+the model makes are on subsequences of lengths seen during training" [@pressTrainShortTest2021, Sec. 4.2].
+:::
+
+Counting pairs of a query and a key instead of queries gives a smaller share, since every query also has many short
+distances. The third example makes the comparison for $n = 2L$.
+
+::: {#exm-lng-unseen-pairs}
+#### Query-key pairs at unseen distances
+
+A causal sequence of $n$ tokens has $n(n+1)/2$ query-key pairs, and $n - s$ of them are at distance $s$. The pairs at
+unseen distances number $\sum_{s=L}^{n-1} (n - s) = (n-L)(n-L+1)/2$. For $L = 2048$ and $n = 4096$ this is
+$2\,098\,176$ out of $8\,390\,656$, almost exactly one quarter.
+:::
+
+The definition is tested by measuring perplexity against the evaluation length. The fourth example is the first
+measurement of Press et al., on the sinusoidal encoding of @def-sup-sinusoidal-positional-encoding.
+
+::: {#exm-lng-press-sinusoidal}
+#### The sinusoidal encoding barely extrapolates
+
+A language model with sinusoidal positions trained on WikiText-103 with $L = 512$ improves its perplexity up to $20$ extra
+tokens, stays level up to $50$, and then degrades; the model trained with $L = 1024$ improves up to $L + 50$ tokens
+[@pressTrainShortTest2021, Sec. 2.2]. In the sense of the definition it extrapolates only to about $L + 50$, although its
+encoding is defined at every position.
+:::
+
+Rotary and relative-bias encodings are defined at every distance as well, and they do better. The fifth example records
+how much better, with the same model and data.
+
+::: {#exm-lng-press-rotary-t5}
+#### Rotary and T5 bias
+
+On the same setup the rotary method (@def-pos-rope) improves perplexity with up to $200$ extra tokens for $L = 512$ and
+$100$ for $L = 1024$, and the learned relative bias of T5 with up to $600$ and $800$ extra tokens
+[@pressTrainShortTest2021, Sec. 2.2]. The T5 bias trains at least twice as slowly as the sinusoidal model, so its
+extrapolation brings no saving over training on the longer length directly.
+:::
+
+ALiBi (@def-pos-alibi) was designed for extrapolation. The sixth example is its headline result on WikiText-103, the
+same benchmark as the two previous examples.
+
+::: {#exm-lng-press-alibi}
+#### ALiBi extrapolates
+
+The ALiBi model trained with $L = 512$ has perplexity $19.73$ at evaluation length $512$ and $18.40$ at length $3072$,
+better than the sinusoidal model trained with $L = 3072$ itself, while training $1.84$ times faster
+[@pressTrainShortTest2021, Sec. 4.1]. In the sense of the definition it extrapolates to six times its training length:
+the extra context lowers the loss.
+:::
+
+At scale the picture is the same with a clear optimum. The seventh example is the 1.3-billion-parameter experiment of
+Press et al.
+
+::: {#exm-lng-press-alibi-large}
+#### The optimum near twice the training length
+
+On the 461 GB CC100+RoBERTa corpus, the ALiBi model trained with $L = 512$ goes from perplexity $9.79$ at $512$ tokens to
+its best, $9.3$, at $1012$ tokens; the one trained with $L = 1024$ goes from $9.16$ to $8.9$ at $2024$ tokens
+[@pressTrainShortTest2021, Sec. 4.2]. Both keep a strong perplexity up to $10\,000$ tokens, so they extrapolate in the
+sense of the definition, but the gain from extra context stops at about $2L$.
+:::
+
+An encoding may also be unable to run at all beyond $L$. The eighth example is the learned absolute embedding, a table
+with one trained row per position.
+
+::: {#exm-lng-learned-table}
+#### A learned table has no row for position $L$
+
+A model with a learned absolute positional embedding (@def-pos-learned-absolute) of $n_{\max} = L$ rows has
+no vector for the position after the last one; Press et al. note that this method "does not have a way to encode
+positions greater than $L$; it therefore has no ability to extrapolate" [@pressTrainShortTest2021, Sec. 2.1, footnote 4]. Length extrapolation is then not even defined.
+:::
+
+Rotary models are the most common today, and the ninth example shows how badly direct extrapolation can fail for them.
+It is the baseline of Chen et al.
+
+::: {#exm-lng-chen-baseline}
+#### A rotary model at twice its length
+
+A 7B LLaMA model, trained with $L = 2048$, has perplexity $7.20$ on PG-19 at length $2048$ and more than $10^3$ at every
+longer length from $4096$ on [@chenExtendingContextWindow2023, Table 1]. Chen et al. describe the failure as catastrophic:
+a question at position $3000$ cannot be answered "even if the evidences are located at location 2900", that is at a
+distance the model has seen [@chenExtendingContextWindow2023, Sec. 2.2].
+:::
+
+The last example separates the two failures that the definition allows, so that the rest of the section can treat them
+in turn. It combines the four encodings of the previous examples.
+
+::: {#exm-lng-two-failures}
+#### Two ways to fail
+
+A learned table fails because the input at an unseen position does not exist, or exists only as an untrained vector. A
+sinusoidal or rotary encoding fails although every position has a well-defined encoding, because the network has never
+seen the values that the encoding takes there. ALiBi avoids both, and position interpolation removes the unseen values by
+mapping long sequences back into the trained range. The next unit makes the two failures precise.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise is a direct count of unseen positions. It repeats @exm-lng-count-unseen with other lengths.
+
+::: {#exr-lng-count-unseen}
+#### Counting unseen positions
+
+A model trained with $L = 4096$ reads a sequence of $n = 6144$ tokens. How many absolute positions and how many relative
+distances are unseen? What share of the queries meets at least one unseen distance?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The unseen absolute positions are $4096, \dots, 6143$, that is $2048$ of them; the unseen distances are the same $2048$
+numbers $4096, \dots, 6143$. The queries at positions $t \ge 4096$ meet an unseen distance, a share of
+$2048/6144 = 1/3$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: trains a tiny rotary model with a short training length and lists, for a longer input, the
+positions and distances its training batches never contained.
+:::
+::::
+:::
+
+Perplexity and mean loss are two names for the same comparison. The second exercise asks for a proof of that fact,
+which justifies stating the definition with the loss while the sources report perplexities.
+
+::: {#exr-lng-perplexity}
+#### Perplexity or loss
+
+Perplexity is the exponential of the mean next-token loss. Prove that a model extrapolates to $L'$ in the sense of
+@def-lng-length-extrapolation if and only if its perplexity on sequences of every length $n \in [L, L']$ is at most its
+perplexity at length $L$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Write $\bar\ell(n)$ for the mean loss at length $n$; the perplexity is $\exp(\bar\ell(n))$. The exponential is strictly
+increasing, so $\bar\ell(n) \le \bar\ell(L)$ holds if and only if $\exp(\bar\ell(n)) \le \exp(\bar\ell(L))$. Applying this
+for every $n \in [L, L']$ gives the equivalence.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #12: reads the token log-probabilities of SmolLM2-135M on one text and checks that the exponential of
+the mean negative log-probability is the perplexity it reports.
+:::
+::::
+:::
+
+The third exercise proves the count of @exm-lng-unseen-pairs and looks at its limit. It shows that the share of
+pairs at unseen distances depends only on the ratio of the two lengths.
+
+::: {#exr-lng-unseen-pairs}
+#### The share of unseen pairs
+
+Prove that a causal sequence of $n > L$ tokens has $(n-L)(n-L+1)/2$ query-key pairs at unseen distances. For $n = \rho L$
+with a fixed $\rho > 1$, find the limit of their share among all $n(n+1)/2$ pairs as $L \to \infty$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+A pair at distance $s$ is a query $t$ with key $t - s$, and $t$ ranges over $s, \dots, n-1$: there are $n - s$ such pairs.
+Summing over $s = L, \dots, n-1$ and substituting $k = n - s$, which runs over $1, \dots, n-L$, gives
+$\sum_{k=1}^{n-L} k = (n-L)(n-L+1)/2$. The share is
+$$\frac{(n-L)(n-L+1)}{n(n+1)} = \frac{(\rho - 1)L\,((\rho-1)L + 1)}{\rho L\,(\rho L + 1)} \longrightarrow
+\frac{(\rho-1)^2}{\rho^2} \quad (L \to \infty).$$
+At $\rho = 2$ the limit is $1/4$, which @exm-lng-unseen-pairs found for $L = 2048$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the causal attention pattern of SmolLM2-135M on a short input and counts the query-key pairs
+at each distance, checking the count $n - s$.
+:::
+::::
+:::
+
+Press et al. evaluate by cutting a long text into nonoverlapping blocks. The fourth exercise computes how much context a
+prediction has under that protocol, the quantity that extrapolation is meant to increase.
+
+::: {#exr-lng-nonoverlapping}
+#### Context under nonoverlapping evaluation
+
+A long text is cut into blocks of $n$ tokens and every token is predicted from the tokens before it in its block. Show
+that a prediction has on average $(n+1)/2$ tokens of context, counting the token itself, as Press et al. state for
+$n = L$ [@pressTrainShortTest2021, Sec. 2.1]. By how much does this average grow when a model trained with $L = 512$ is
+evaluated with blocks of $n = 3072$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The token at position $t$ of a block sees the $t + 1$ tokens at positions $0, \dots, t$. The mean over
+$t = 0, \dots, n-1$ is $\frac1n \sum_{t=0}^{n-1}(t+1) = \frac{n(n+1)}{2n} = \frac{n+1}{2}$. For $n = 512$ it is $256.5$,
+for $n = 3072$ it is $1536.5$: six times more context on average, which is what the ALiBi model of
+@exm-lng-press-alibi turns into a lower perplexity.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #12: scores a long text with SmolLM2-135M in nonoverlapping blocks of two lengths and reports the mean
+context per prediction and the perplexity of each.
+:::
+::::
+:::
+
+Chen et al. evaluate instead with a sliding window, a protocol taken from Press et al.
+[@chenExtendingContextWindow2023, Sec. 3.2]. The fifth exercise computes the context per prediction and the number of
+forward passes it costs.
+
+::: {#exr-lng-sliding-window}
+#### Context under sliding-window evaluation
+
+A window of $n$ tokens slides over a text of $N \ge n$ tokens with stride $S$ dividing $N - n$; the first window scores
+all its tokens and every later window scores only its last $S$ tokens. Find the number of forward passes and the mean
+context of a token scored by a later window. Evaluate both for $n = 8192$, $S = 256$ and $N = 32768$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The windows start at $0, S, 2S, \dots, N - n$, so there are $(N - n)/S + 1$ forward passes. A later window scores its
+positions $n - S, \dots, n - 1$, with contexts $n - S + 1, \dots, n$, whose mean is $n - (S-1)/2$. For the numbers given:
+$(32768 - 8192)/256 + 1 = 97$ passes, and a mean context of $8192 - 127.5 = 8064.5$ tokens. The protocol buys almost
+full context for every token at the price of $n/S$ times more passes per scored token than nonoverlapping evaluation.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #12: scores one text with SmolLM2-135M by a sliding window and by nonoverlapping blocks and compares
+the number of forward passes and the perplexities.
+:::
+::::
+:::
+
+The definition asks for a mean loss that does not grow. The sixth exercise studies a model in which tokens at unseen
+positions have their own loss, to see when the mean grows.
+
+::: {#exr-lng-two-level-loss}
+#### A two-level model of the loss
+
+Suppose a model has mean loss $\ell_0$ on the predictions at positions $t < L$ and $\ell_1$ on those at $t \ge L$. Show
+that its mean loss at length $n \ge L$ is $\bar\ell(n) = (L\ell_0 + (n - L)\ell_1)/n$, and that it extrapolates to every
+$L' > L$ if $\ell_1 \le \ell_0$ and to no $L' > L$ if $\ell_1 > \ell_0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+There are $L$ predictions at positions below $L$ and $n - L$ at positions from $L$ on; averaging gives the formula. Then
+$\bar\ell(n) - \ell_0 = (n - L)(\ell_1 - \ell_0)/n$, and $\bar\ell(L) = \ell_0$. If $\ell_1 \le \ell_0$ the difference is
+at most $0$ for every $n \ge L$, so the model extrapolates to every $L'$. If $\ell_1 > \ell_0$ it is positive for every
+$n > L$, so already $n = L + 1 \le L'$ violates the definition.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #12: reads the per-token log-probabilities of SmolLM2-135M on a long text and averages them below and
+above a chosen position.
+:::
+::::
+:::
+
+The two-level model can be fitted to a published result. The seventh exercise extracts from @exm-lng-press-alibi the
+loss of the predictions that only an extrapolating model makes.
+
+::: {#exr-lng-alibi-tail-loss}
+#### The loss of the extra predictions
+
+Use the two-level model of @exr-lng-two-level-loss with $L = 512$, $\ell_0 = \ln 19.73$ and a mean loss of $\ln 18.40$ at
+$n = 3072$, the perplexities of @exm-lng-press-alibi. Find $\ell_1$ and the corresponding perplexity, and say what the
+simplification ignores.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+From $3072 \ln 18.40 = 512 \ln 19.73 + 2560\,\ell_1$, $\ell_1 = (3072 \ln 18.40 - 512 \ln 19.73)/2560 \approx 2.898$
+nats, a perplexity of $e^{2.898} \approx 18.14$ on the predictions at positions $512$ to $3071$. The model ignores that
+the loss at positions below $L$ also changes with the evaluation protocol, and that the loss decreases gradually with
+the position rather than in one step; it only indicates that the extra predictions are better than the first $512$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #12: trains a tiny ALiBi model with a short training length and measures its mean loss below and
+above that length on longer evaluation sequences.
+:::
+::::
+:::
+
+A model whose heads never look further than $L - 1$ tokens back meets no unseen distance at any length. The eighth
+exercise proves this, which is the idea behind the ALiBi unit that follows.
+
+::: {#exr-lng-window-no-unseen}
+#### A window removes unseen distances
+
+A causal attention head with window $w \le L$ lets the query at $t$ attend only to the keys at $u$ with
+$t - w < u \le t$. Show that at every length $n$ the head uses only relative distances seen in training, and that the
+number of keys it attends to never exceeds what a training sequence of length $L$ offers.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The distances used are $s = t - u$ with $0 \le s < w \le L$, so $s \le L - 1$, which every training sequence of length
+$L$ contains (the pair of positions $L - 1$ and $L - 1 - s$). The query attends to at most $w \le L$ keys, and a query at
+position $w - 1$ of a training sequence of length $L$ already attends to $w$ keys. Neither the distances nor the number of
+keys is new, whatever $n$ is.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: trains a tiny model with sliding-window attention and checks that its outputs at positions beyond
+the training length depend only on the last $w$ tokens.
+:::
+::::
+:::
+
+The ninth exercise is a converse of @exm-lng-two-failures for learned tables. It asks what extrapolation would even mean
+if the table had extra rows.
+
+::: {#exr-lng-table-extra-rows}
+#### A table longer than the training length
+
+A model has a learned position table with $2L$ rows but is trained only on sequences of at most $L$ tokens. Explain why
+the model can be run on $2L$ tokens, and why the definition still says nothing in its favour.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The rows $L, \dots, 2L - 1$ exist, so the forward pass is defined on $2L$ tokens. But no training sequence reaches those
+positions, so, as the next unit proves, the rows are still what the initialisation and the optimiser made of
+them, independently of the data. The model then adds untrained vectors to the inputs of half the positions; nothing in
+training constrains its loss there, and the definition is a statement about that loss.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: trains a tiny model with a learned position table longer than its training length and compares
+the unused rows with their initial values.
+:::
+::::
+:::
+
+The last exercise computes how much of a uniform attention head's weight falls on unseen distances. Weights, not pair
+counts, decide how much the unseen values can change an output.
+
+::: {#exr-lng-uniform-mass}
+#### Weight on unseen distances
+
+A causal head attends uniformly: the query at $t$ gives weight $1/(t+1)$ to each key $u \le t$. Show that the weight it
+puts on unseen distances is $1 - L/(t+1)$ for $t \ge L$, and that its average over the queries $t = 0, \dots, n-1$ is
+$$\frac{n - L}{n} - \frac{L}{n}\left(H_n - H_L\right), \qquad H_k = \sum_{i=1}^k \frac1i.$$
+Evaluate the limit for $n = 2L$ as $L \to \infty$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For $t \ge L$ the unseen distances are $L, \dots, t$, that is $t - L + 1$ keys of the $t + 1$, weight
+$(t + 1 - L)/(t + 1) = 1 - L/(t+1)$; for $t < L$ the weight is $0$. The average is
+$$\frac1n \sum_{t=L}^{n-1}\left(1 - \frac{L}{t+1}\right) = \frac{n - L}{n} - \frac Ln \sum_{k=L+1}^{n}\frac1k
+= \frac{n-L}{n} - \frac Ln (H_n - H_L).$$
+For $n = 2L$, $H_{2L} - H_L \to \ln 2$, so the average tends to $\tfrac12 - \tfrac12\ln 2 \approx 0.153$; for $L = 2048$
+it is $0.1535$. A quarter of the pairs (@exr-lng-unseen-pairs) carries only about $15\%$ of a uniform head's weight,
+because the queries with many unseen keys also have many seen ones.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the attention weights of SmolLM2-135M on a long input and sums, for each query, the weight
+beyond a chosen distance, for comparison with the uniform head.
+:::
+::::
+:::
+::::
+
+## Why learned and rotary positions fail
+
+The two failures of @exm-lng-two-failures have a precise form. For a learned table, the rows of unseen positions receive
+no gradient, so training never touches them. For a rotary encoding, the relative angle of each frequency pair at an unseen
+distance lies outside the set of angles seen in training whenever that pair turns less than once over the training
+length, and the proposition counts such pairs.
+
+:::: {.statement-box}
+::: {#prp-lng-unseen-positions}
+#### Unseen positions of learned and rotary encodings
+
+Let a model be trained on sequences of at most $L$ tokens.
+
+1. **Learned absolute positions.** Let the model use a learned absolute positional embedding
+   (@def-pos-learned-absolute) with $n_{\max} \ge L$ rows, indexed here from $0$ like the positions of this section:
+   the input at position $t$ is a token embedding plus the row $\mathbf p_t$, $t = 0, \dots, n_{\max} - 1$. Then the
+   gradient of the training loss with respect to every row $\mathbf p_t$, $t \ge L$, is zero at every step. Under
+   stochastic gradient descent or Adam with learning rates $\eta_1, \eta_2, \dots$ and decoupled weight decay $\lambda \ge 0$, after $T$ steps
+   $\mathbf p_t = \prod_{\tau=1}^{T}(1 - \eta_\tau\lambda)\,\mathbf p_t^{(0)}$ for every $t \ge L$, where
+   $\mathbf p_t^{(0)}$ is the initial row: these rows do not depend on the data.
+2. **Rotary positions, slow pairs.** With frequencies $\theta_c = b^{-2c/d_k}$ (@def-pos-rope), the relative angle of pair
+   $c$ at distance $s$ is $s\theta_c$. If $(L-1)\theta_c < 2\pi$, the angles seen in training lie in the arc
+   $[0, (L-1)\theta_c]$, and every distance $s$ with $L \le s < 2\pi/\theta_c$ gives an angle in $[0, 2\pi)$ outside this
+   arc. These pairs are exactly the $c \in \{0, \dots, d_k/2 - 1\}$ with
+   $$c > c^\ast = \frac{d_k}{2\ln b}\,\ln\frac{L-1}{2\pi}.$$
+3. **Rotary positions, fast pairs.** If $(L-1)\theta_c \ge 2\pi$, every angle $\varphi \in [0, 2\pi)$ lies within
+   $\theta_c/2$ of an angle $s\theta_c$ with $0 \le s \le L-1$.
+:::
+
+::::
+
+*Proof.* (1) A training sequence of $n \le L$ tokens uses the rows $\mathbf p_0, \dots, \mathbf p_{n-1}$ only, so its loss,
+and the loss of any batch of such sequences, is constant in $\mathbf p_t$ for $t \ge L$; the partial gradient with respect
+to these rows is zero. Under stochastic gradient descent with decoupled weight decay the update of such a row is
+$\mathbf p_t \leftarrow \mathbf p_t - \eta_\tau(\mathbf 0 + \lambda\mathbf p_t) = (1 - \eta_\tau\lambda)\mathbf p_t$. Under
+Adam the first and second moment estimates of the row start at zero and are updated with zero gradients, so they stay
+zero; the adaptive term $\hat{\mathbf m}/(\sqrt{\hat{\mathbf v}} + \epsilon)$ is zero (the constant $\epsilon > 0$
+prevents a division by zero), and the update is again multiplication by $1 - \eta_\tau\lambda$. Composing the $T$ updates
+gives the product.
+
+(2) For $0 \le s \le L - 1$, $0 \le s\theta_c \le (L-1)\theta_c < 2\pi$, so the trained angles, taken in $[0, 2\pi)$, lie in
+$[0, (L-1)\theta_c]$. For $L \le s < 2\pi/\theta_c$, $(L-1)\theta_c < L\theta_c \le s\theta_c < 2\pi$, so $s\theta_c$ is
+already in $[0, 2\pi)$ and outside the arc. Finally, since $b > 1$ and $L - 1 > 0$,
+$$(L-1)b^{-2c/d_k} < 2\pi \iff -\frac{2c}{d_k}\ln b < \ln\frac{2\pi}{L-1} \iff c > \frac{d_k}{2\ln b}\ln\frac{L-1}{2\pi}.$$
+
+(3) Let $\varphi \in [0, 2\pi)$ and $k = \lfloor \varphi/\theta_c \rfloor$, so $k\theta_c \le \varphi < (k+1)\theta_c$. Since
+$k\theta_c \le \varphi < 2\pi \le (L-1)\theta_c$, $k < L - 1$, so both $k$ and $k + 1$ are trained distances. The point
+$\varphi$ lies in an interval of length $\theta_c$ between two trained angles, so it is within $\theta_c/2$ of one of them.
+$\square$
+
+The proof of part 2 compares single pairs; a query-key score combines all pairs at once, so an unseen distance can produce
+an unseen combination even when each fast pair is covered in the sense of part 3. Chen et al. make this point with the
+score function itself, and the interpolation bound below returns to it.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example is part 1 on the smallest model that shows it. The table is longer than the training length, so the
+untouched rows exist and can be inspected.
+
+::: {#exm-lng-zero-gradient-toy}
+#### A table of eight rows trained on four positions
+
+A model with a table $\mathbf p_0, \dots, \mathbf p_7$ is trained on sequences of $L = 4$ tokens. Every loss it ever
+computes depends on $\mathbf p_0, \dots, \mathbf p_3$ only, so the rows $\mathbf p_4, \dots, \mathbf p_7$ get zero
+gradient. Without weight decay they are, after training, exactly the random vectors drawn at initialisation.
+:::
+
+What an untouched row looks like depends on the initialisation. The second example computes its size for a common choice,
+normal entries with standard deviation $0.02$.
+
+::: {#exm-lng-init-row-norm}
+#### The size of an untrained row
+
+With width $d = 768$ and independent entries of law $\mathcal N(0, 0.02^2)$, an initial row has
+$\mathbb E\|\mathbf p_t^{(0)}\|^2 = 768 \times 0.02^2 = 0.3072$, a root-mean-square norm of $0.554$. The model adds a random
+vector of this size, in a random direction, to the token embeddings at every unseen position.
+:::
+
+Weight decay changes the untouched rows, but not through the data. The third example evaluates the product of part 1
+for a constant learning rate.
+
+::: {#exm-lng-weight-decay-rows}
+#### Weight decay shrinks the unseen rows
+
+With a constant learning rate $\eta = 3 \times 10^{-4}$, decoupled weight decay $\lambda = 0.1$ and $T = 10^5$ steps, the
+unseen rows are multiplied by $(1 - 3 \times 10^{-5})^{10^5} \approx e^{-3} \approx 0.0498$. They end as one twentieth of
+their random initial values: small, but still random.
+:::
+
+Rotary encodings have no table, and their fast pairs behave well. The fourth example is the fastest pair, $c = 0$, whose
+frequency is one radian per token.
+
+::: {#exm-lng-fast-pair}
+#### The fastest pair turns hundreds of times
+
+With $\theta_0 = 1$ and $L = 2048$, the trained angles of pair $0$ go around the circle $(L-1)/(2\pi) \approx 325.8$ times.
+By part 3 every angle is within $1/2$ radian of a trained one, so an unseen distance gives this pair an angle close to
+one it has seen.
+:::
+
+The slowest pair behaves in the opposite way. The fifth example computes its trained arc for a realistic head dimension.
+
+::: {#exm-lng-slow-pair}
+#### The slowest pair never turns
+
+With $d_k = 128$, $b = 10^4$ and $L = 2048$, the slowest pair $c = 63$ has $\theta_{63} = 10^{-4 \cdot 126/128} \approx
+1.155 \times 10^{-4}$. Its trained angles fill the arc $[0, 0.236]$ radians, about $13.5$ degrees. At distance $4095$ its
+angle is $0.473$: twice the largest angle it has seen.
+:::
+
+Between these extremes, part 2 counts the slow pairs. The sixth example does it for the head dimension of the LLaMA
+setting that Chen et al. use, $d_k = 4096/32 = 128$ [@chenExtendingContextWindow2023, Fig. 2].
+
+::: {#exm-lng-count-slow-pairs}
+#### Twenty-three slow pairs
+
+For $d_k = 128$, $b = 10^4$, $L = 2048$: $c^\ast = \frac{128}{2 \ln 10^4}\ln\frac{2047}{2\pi} \approx 40.2$, so the pairs
+$c = 41, \dots, 63$ are slow, $23$ of the $64$. @fig-lng-rope-turns plots the number of turns of every pair.
+
+![Number of turns $(L-1)\theta_c/2\pi$ of the relative angle of each rotary pair over the trained distances, for
+$d_k = 128$ and $b = 10^4$. The pairs below the dashed line never complete a turn in training.](figures/lng-rope-turns.svg){#fig-lng-rope-turns width=75%}
+:::
+
+A longer training length helps only logarithmically. The seventh example reads the effect of multiplying $L$ by four off
+the formula for $c^\ast$.
+
+::: {#exm-lng-longer-training}
+#### Training longer moves the threshold slowly
+
+Each doubling of $L - 1$ raises $c^\ast$ by $d_k \ln 2/(2\ln b) \approx 4.8$ for $d_k = 128$, $b = 10^4$. At $L = 8192$,
+$c^\ast \approx 49.8$ and $14$ pairs remain slow, as the second series of @fig-lng-rope-turns shows: four times the
+training length removes only $9$ of the $23$ slow pairs.
+:::
+
+A small open model gives a second set of numbers. The eighth example reads them from the configuration of SmolLM2-135M,
+which sets width $576$, $9$ query heads, base $b = 10^5$ and a maximal position of $8192$.
+
+::: {#exm-lng-smollm-pairs}
+#### Slow pairs of SmolLM2-135M
+
+The head dimension is $d_k = 576/9 = 64$. Taking the maximal position as the training length, $L = 8192$, and $b = 10^5$, $c^\ast = \frac{64}{2\ln 10^5}
+\ln\frac{8191}{2\pi} \approx 19.9$, so the pairs $c = 20, \dots, 31$ are slow, $12$ of $32$. Beyond $8192$ tokens these
+twelve pairs produce angles the model has never seen.
+:::
+
+Part 3 says that a fast pair comes close to a trained angle, not that it hits one. The ninth example shows that it never
+hits one exactly.
+
+::: {#exm-lng-new-angles-exact}
+#### Every unseen distance gives a new angle
+
+For pair $0$, two distances $s \ne s'$ with the same angle modulo $2\pi$ would satisfy $s - s' = 2\pi k$ for an integer
+$k$, impossible since $\pi$ is irrational. So every unseen distance gives pair $0$ an angle that is new, though within
+$1/2$ radian of a trained one, and the vector of all $d_k/2$ angles is new as a whole. An exercise below extends
+this to every pair.
+:::
+
+The same analysis applies to the sinusoidal encoding of @def-sup-sinusoidal-positional-encoding, with absolute positions in
+place of distances. The last example counts its slow pairs at width $512$ and training length $512$.
+
+::: {#exm-lng-sinusoidal-slow}
+#### Slow pairs of the sinusoidal encoding
+
+The sinusoidal encoding uses the frequencies $\omega_i = 10000^{-2i/d}$, $i = 0, \dots, d/2 - 1$, at absolute positions
+$0, \dots, L - 1$. For $d = 512$ and $L = 512$ the threshold is $\frac{512}{2\ln 10^4}\ln\frac{511}{2\pi} \approx 122.3$, so
+$133$ of the $256$ pairs never complete a turn. Every position beyond $L$ gives these pairs new values, which agrees with
+the weak extrapolation of @exm-lng-press-sinusoidal.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise applies the count of part 2 to a smaller head. It repeats the computation of @exm-lng-count-slow-pairs.
+
+::: {#exr-lng-count-slow-small}
+#### Slow pairs of a smaller head
+
+For $d_k = 64$ and $b = 10^4$, count the slow pairs at $L = 2048$ and at $L = 8192$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+At $L = 2048$, $c^\ast = \frac{64}{2 \ln 10^4}\ln\frac{2047}{2\pi} \approx 20.1$, so $c = 21, \dots, 31$ are slow: $11$
+pairs of $32$. At $L = 8192$, $c^\ast \approx 24.9$ and $c = 25, \dots, 31$ are slow: $7$ pairs.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a tiny rotary configuration with $d_k = 64$ and reads its frequencies, counting those below
+$2\pi/(L-1)$.
+:::
+::::
+:::
+
+The count of slow pairs has a closed form. The second exercise derives it from the threshold of part 2.
+
+::: {#exr-lng-count-formula}
+#### A closed form for the count
+
+Show that if $c^\ast$ is not an integer and $0 \le c^\ast < d_k/2 - 1$, the number of slow pairs is
+$d_k/2 - 1 - \lfloor c^\ast \rfloor$. What is the count if $c^\ast < 0$, and what does $c^\ast < 0$ mean for $L$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The slow pairs are the integers $c$ with $c^\ast < c \le d_k/2 - 1$. When $c^\ast$ is not an integer, the smallest such $c$
+is $\lfloor c^\ast\rfloor + 1 \le d_k/2 - 1$, and the count is $(d_k/2 - 1) - (\lfloor c^\ast \rfloor + 1) + 1 =
+d_k/2 - 1 - \lfloor c^\ast\rfloor$. If $c^\ast < 0$ every pair, including $c = 0$, is slow: the count is $d_k/2$. This
+happens when $L - 1 < 2\pi$, that is $L \le 7$: even the fastest pair, one radian per token, does not complete a turn.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: compares the closed form with a direct count over the frequencies of tiny rotary configurations for
+several $L$.
+:::
+::::
+:::
+
+Part 1 rests on the loss not depending on some rows. The third exercise asks for that step in detail, for a model of any
+depth.
+
+::: {#exr-lng-zero-gradient}
+#### Why the gradient vanishes
+
+A model maps $\mathbf x_t = \mathbf e_t + \mathbf p_t$, $t = 0, \dots, n-1$, through any differentiable network to a loss
+$\ell$. Show that $\partial \ell/\partial \mathbf p_t = \mathbf 0$ for $t \ge n$, and that the same holds for the sum of
+the losses of a batch of sequences of lengths at most $L$, for every $t \ge L$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The loss is a composite $\ell = g(\mathbf x_0, \dots, \mathbf x_{n-1})$, and $\mathbf p_t$ for $t \ge n$ is not an argument
+of any $\mathbf x_i$. Changing $\mathbf p_t$ leaves every argument, hence $\ell$, unchanged, so the partial derivative is
+zero. A batch loss is a sum of such losses, each of which does not involve $\mathbf p_t$ when $t \ge L \ge n$; the
+derivative of the sum is the sum of zeros.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: trains a tiny model with a learned position table of twice the training length for one step and
+reports the gradient norm of every row.
+:::
+::::
+:::
+
+A long enough training length makes every rotary pair turn at least once. The fourth exercise finds that length, which
+shows why the slow pairs cannot be trained away in practice.
+
+::: {#exr-lng-all-pairs-turn}
+#### When every pair turns
+
+Find the smallest $L$ for which no pair is slow, in terms of $d_k$ and $b$, and evaluate it for $d_k = 128$ and
+$b = 10^4$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+No pair is slow when the slowest one, $c = d_k/2 - 1$ with $\theta = b^{-(d_k-2)/d_k}$, satisfies $(L-1)\theta \ge 2\pi$,
+that is $L \ge 1 + 2\pi b^{(d_k-2)/d_k}$. For $d_k = 128$ and $b = 10^4$, $b^{126/128} = 10^{3.9375} \approx 8659.6$, so
+$L \ge 54\,412$: about $27$ times the training length of @exm-lng-count-slow-pairs.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds the rotary frequencies of a configuration with $d_k = 128$ and $b = 10^4$ and finds the
+smallest length at which the slowest pair completes a turn.
+:::
+::::
+:::
+
+The base $b$ is a design choice, and models with larger bases exist. The fifth exercise shows which way the count moves
+when the base grows.
+
+::: {#exr-lng-base-effect}
+#### A larger base, more slow pairs
+
+Show that the number of slow pairs is nondecreasing in $b$ for fixed $d_k$ and $L \ge 8$, and compute it for $d_k = 128$,
+$L = 2048$ and $b = 10^5$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For $L \ge 8$, $\ln((L-1)/2\pi) > 0$, so $c^\ast = \frac{d_k}{2\ln b}\ln\frac{L-1}{2\pi}$ decreases as $b$ grows, and the set
+$\{c : c > c^\ast\}$ can only grow. For $b = 10^5$, $c^\ast = \frac{128}{2 \times 11.513}\times 5.787 \approx 32.2$, so
+$31$ pairs are slow, against $23$ for $b = 10^4$. A larger base slows every pair but the first.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: counts the slow pairs of tiny rotary configurations with bases $10^4$ and $10^5$.
+:::
+::::
+:::
+
+The sixth exercise asks for the proof of part 3 in a slightly sharper form. It shows how the covering radius depends on
+the number of turns.
+
+::: {#exr-lng-covering}
+#### How close the fast pairs come
+
+Let $(L-1)\theta_c \ge 2\pi$. Prove that every $\varphi \in [0, 2\pi)$ is within $\theta_c/2$ of a trained angle, and that
+the bound $\theta_c/2$ cannot be improved in general when $2\pi$ is a multiple of $\theta_c$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The first claim is part 3 of the proposition: with $k = \lfloor\varphi/\theta_c\rfloor$ the trained angles $k\theta_c$ and
+$(k+1)\theta_c$ enclose $\varphi$, and $k + 1 \le L - 1$ because $k\theta_c \le \varphi < 2\pi \le (L-1)\theta_c$. If
+$2\pi = K\theta_c$ for an integer $K$, the trained angles modulo $2\pi$ are exactly $0, \theta_c, \dots, (K-1)\theta_c$, and
+the midpoint $\theta_c/2$ is at distance exactly $\theta_c/2$ from the nearest of them.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: computes, for a tiny rotary configuration, the largest gap between trained angles of each fast
+pair and compares it with $\theta_c$.
+:::
+::::
+:::
+
+Part 1 allows any learning-rate schedule. The seventh exercise bounds the shrinking factor by the total learning rate,
+which is easy to compute for common schedules.
+
+::: {#exr-lng-schedule-decay}
+#### Weight decay under a schedule
+
+Show that $\prod_{\tau=1}^{T}(1 - \eta_\tau\lambda) \le \exp(-\lambda\sum_\tau \eta_\tau)$ when every $\eta_\tau\lambda \le 1$,
+and evaluate the bound for a cosine schedule from $3 \times 10^{-4}$ to $0$ over $T = 10^5$ steps with $\lambda = 0.1$,
+whose learning rates sum to about $T\eta_{\max}/2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For $0 \le x \le 1$, $0 \le 1 - x \le e^{-x}$, by convexity of the exponential. Multiplying these inequalities, all
+between nonnegative numbers, gives the bound. Here $\sum_\tau\eta_\tau \approx 10^5 \times 3 \times 10^{-4}/2 = 15$, so the
+factor is at most $e^{-1.5} \approx 0.22$: the unseen rows end at less than a quarter of their initial size, still random.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: trains a tiny model with a learned table and decoupled weight decay under a cosine schedule and
+compares the final norm of an unused row with the bound.
+:::
+::::
+:::
+
+The proof of part 1 used a property of Adam that is worth checking in full. The eighth exercise asks for it, including the
+bias correction.
+
+::: {#exr-lng-adam-zero}
+#### Adam leaves an untouched parameter alone
+
+Adam keeps $\mathbf m_\tau = \beta_1\mathbf m_{\tau-1} + (1-\beta_1)\mathbf g_\tau$ and
+$\mathbf v_\tau = \beta_2\mathbf v_{\tau-1} + (1-\beta_2)\mathbf g_\tau^2$ from $\mathbf m_0 = \mathbf v_0 = \mathbf 0$, and
+updates by $-\eta_\tau\hat{\mathbf m}_\tau/(\sqrt{\hat{\mathbf v}_\tau} + \epsilon)$ with
+$\hat{\mathbf m}_\tau = \mathbf m_\tau/(1-\beta_1^\tau)$ and $\hat{\mathbf v}_\tau = \mathbf v_\tau/(1-\beta_2^\tau)$. Show
+that a parameter whose gradient is zero at every step is never changed by this update.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By induction, $\mathbf m_\tau = \mathbf v_\tau = \mathbf 0$ for all $\tau$: true at $\tau = 0$, and if true at $\tau - 1$ then
+$\mathbf m_\tau = \beta_1 \mathbf 0 + (1-\beta_1)\mathbf 0 = \mathbf 0$ and likewise for $\mathbf v_\tau$. The bias
+corrections divide by $1 - \beta^\tau > 0$, so $\hat{\mathbf m}_\tau = \hat{\mathbf v}_\tau = \mathbf 0$, and the update is
+$-\eta_\tau \mathbf 0/(\mathbf 0 + \epsilon) = \mathbf 0$ because $\epsilon > 0$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: trains a tiny model with Adam and no weight decay and checks that an unused row of its position
+table is bitwise equal to its initial value.
+:::
+::::
+:::
+
+The ninth exercise generalises @exm-lng-new-angles-exact to every pair. It needs a classical fact about $\pi$.
+
+::: {#exr-lng-irrational-angles}
+#### No two distances share an angle
+
+Let $b > 1$ be an integer. Using that $\pi$ is transcendental and that $b^{-2c/d_k}$ is algebraic, show that for every pair
+$c$ the angles $s\theta_c$ modulo $2\pi$, $s = 0, 1, 2, \dots$, are pairwise distinct.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Suppose $s\theta_c \equiv s'\theta_c \pmod{2\pi}$ with $s \ne s'$, so $(s - s')\theta_c = 2\pi k$ for an integer $k$. Since
+$\theta_c > 0$ and $s \ne s'$, $k \ne 0$, and $\pi = (s-s')\theta_c/(2k)$. The right-hand side is a rational multiple of
+$\theta_c = b^{-2c/d_k}$, a root of the polynomial $b^{2c}x^{d_k} - 1$, hence algebraic; so $\pi$ would be algebraic,
+which it is not. The angles are therefore pairwise distinct.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: computes the angles of every pair of a tiny rotary configuration over many distances and checks
+that no two coincide modulo $2\pi$ in floating point.
+:::
+::::
+:::
+
+The last exercise looks at the count when heads grow wide. It gives the share of slow pairs as a simple function of $L$
+and $b$.
+
+::: {#exr-lng-slow-share-limit}
+#### The share of slow pairs for wide heads
+
+Show that, for fixed $b$ and $L$ with $1 < (L-1)/2\pi < b$, the share of slow pairs among the $d_k/2$ pairs tends to
+$1 - \ln((L-1)/2\pi)/\ln b$ as $d_k \to \infty$. Evaluate it for $L = 2048$ and $b = 10^4$ and compare with
+@exm-lng-count-slow-pairs.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Write $\gamma = \ln((L-1)/2\pi)/\ln b \in (0, 1)$, so $c^\ast = \gamma d_k/2$. The number of slow pairs is the number of
+integers in $(c^\ast, d_k/2 - 1]$, which lies between $d_k/2 - 1 - c^\ast - 1$ and $d_k/2 - c^\ast$. Dividing by $d_k/2$
+gives a share between $1 - \gamma - 4/d_k$ and $1 - \gamma$, which tends to $1 - \gamma$. For $L = 2048$, $b = 10^4$:
+$\gamma = 5.786/9.210 \approx 0.628$, a limit share of $0.372$, close to $23/64 \approx 0.359$ at $d_k = 128$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: counts the slow pairs of rotary configurations of growing head dimension and plots their share
+against the limit.
+:::
+::::
+:::
+::::
+
+## Why ALiBi extrapolates
+
+ALiBi (@def-pos-alibi) adds to the score of a query at $t$ and a key at $u$ the bias $-m(t-u)$, with a fixed slope $m > 0$
+per head, and adds no position vector to the inputs [@pressTrainShortTest2021, Sec. 3]. An unseen distance therefore
+produces no unseen input: it only produces a more negative bias than any seen in training. The proposition below makes
+the consequence quantitative. When the content part of the scores is bounded, the weight of distant keys decays
+geometrically, so each head is close to a head with a finite window, and a window no longer than $L$ uses only trained
+distances (@exr-lng-window-no-unseen).
+
+:::: {.statement-box}
+::: {#prp-lng-alibi-window}
+#### ALiBi heads are close to windowed heads
+
+Consider an ALiBi head with slope $m > 0$ whose query at position $t$ gives the key at $u \le t$ the score
+$z_{tu} - m(t - u)$ and the weight $\alpha_{tu} = \exp(z_{tu} - m(t-u))/\sum_{u' \le t}\exp(z_{tu'} - m(t-u'))$, where the
+content scores satisfy $|z_{tu}| \le \kappa$. Then, for every $t$ and $u \le t$, with $s = t - u$:
+
+1. $e^{-2\kappa}(1 - e^{-m})\,e^{-ms} \le \alpha_{tu} \le e^{2\kappa}e^{-ms}$;
+2. for every integer $w \ge 1$, the weight on keys at distances $s \ge w$ satisfies
+   $$\varepsilon_t(w) = \sum_{u \le t - w}\alpha_{tu} \le \frac{e^{2\kappa}e^{-mw}}{1 - e^{-m}},$$
+   a bound that depends neither on $t$ nor on the sequence length;
+3. if $\mathbf o_t = \sum_{u \le t}\alpha_{tu}\mathbf v_u$ is the output of the head and $\mathbf o_t^{(w)}$ the output of
+   the same head restricted to the keys at distances $s < w$ (the same scores, renormalised over those keys), then
+   $\|\mathbf o_t - \mathbf o_t^{(w)}\| \le 2\varepsilon_t(w)\max_{u \le t}\|\mathbf v_u\|$.
+
+In particular, for $\varepsilon \in (0, 1)$ the window
+$w(\varepsilon) = \bigl\lceil \bigl(2\kappa + \ln\frac{1}{\varepsilon(1 - e^{-m})}\bigr)/m \bigr\rceil$ gives
+$\varepsilon_t(w(\varepsilon)) \le \varepsilon$ at every length, and if $w(\varepsilon) \le L$ the head is, up to
+$2\varepsilon\max\|\mathbf v_u\|$, a head that uses only distances seen in training.
+:::
+
+::::
+
+*Proof.* (1) Each term of the denominator lies between $e^{-\kappa}e^{-ms'}$ and $e^{\kappa}e^{-ms'}$, with $s' = t - u'$
+running over $0, \dots, t$. The term $s' = 0$ alone gives a denominator of at least $e^{-\kappa}$, and the geometric series
+gives at most $e^{\kappa}\sum_{s' \ge 0}e^{-ms'} = e^{\kappa}/(1 - e^{-m})$. The numerator lies between $e^{-\kappa}e^{-ms}$
+and $e^{\kappa}e^{-ms}$. Dividing the upper bound of the numerator by the lower bound of the denominator gives
+$\alpha_{tu} \le e^{2\kappa}e^{-ms}$, and the lower bound by the upper bound gives the left inequality.
+
+(2) Summing the upper bound of (1) over $s = w, \dots, t$ gives
+$\varepsilon_t(w) \le e^{2\kappa}\sum_{s \ge w}e^{-ms} = e^{2\kappa}e^{-mw}/(1 - e^{-m})$.
+
+(3) Write $\varepsilon = \varepsilon_t(w)$; it is less than $1$ because the key at $u = t$ is in the window and has positive
+weight. The restricted head gives the key $u$ in the window the weight $\alpha_{tu}/(1 - \varepsilon)$, so
+$$\mathbf o_t - \mathbf o_t^{(w)} = \sum_{s < w}\alpha_{tu}\Bigl(1 - \frac{1}{1-\varepsilon}\Bigr)\mathbf v_u
++ \sum_{s \ge w}\alpha_{tu}\mathbf v_u.$$
+The first weights sum in absolute value to $(1 - \varepsilon)\cdot\frac{\varepsilon}{1 - \varepsilon} = \varepsilon$ and the
+second to $\varepsilon$; the triangle inequality gives the bound $2\varepsilon\max\|\mathbf v_u\|$. The window
+$w(\varepsilon)$ makes the bound of (2) at most $\varepsilon$, since
+$mw \ge 2\kappa + \ln\frac{1}{\varepsilon(1-e^{-m})}$ is equivalent to $\frac{e^{2\kappa}e^{-mw}}{1-e^{-m}} \le \varepsilon$.
+If $w(\varepsilon) \le L$, the restricted head uses distances below $L$ only, all of which occur in training.
+$\square$
+
+The proposition is a statement about one head with bounded content scores; it does not say that a trained model has small
+$\kappa$, and heads with gentle slopes have windows longer than $L$. It explains why ALiBi does not break at unseen
+lengths, and also why the gain from extra context saturates, as Press et al. observe.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example writes down the slopes that Press et al. use. They are fixed before training and never learned.
+
+::: {#exm-lng-alibi-slopes}
+#### The slopes of an eight-head model
+
+For $8$ heads the slopes are $1/2, 1/4, \dots, 1/256$ [@pressTrainShortTest2021, Sec. 3]. The head with slope $1/2$ adds
+$-5$ to the score of a key ten tokens back and $-50$ to one a hundred tokens back; the head with slope $1/256$ adds only
+$-0.39$ to the latter.
+:::
+
+Other head counts use the same rule. The second example states it and checks it for sixteen heads.
+
+::: {#exm-lng-alibi-slopes-general}
+#### Slopes for any number of heads
+
+For $h$ heads the slopes are the geometric sequence $2^{-8/h}, 2^{-16/h}, \dots, 2^{-8}$, with first term and ratio
+$2^{-8/h}$ [@pressTrainShortTest2021, Sec. 3]. For $h = 16$ they are $2^{-0.5}, 2^{-1}, \dots, 2^{-8}$, which contain the
+eight slopes of the previous example and their geometric means.
+:::
+
+With no content signal, $\kappa = 0$, the weights are exactly geometric. The third example computes them for the
+steepest head.
+
+::: {#exm-lng-alibi-geometric}
+#### Geometric weights
+
+If all $z_{tu}$ are equal, $\alpha_{tu} = e^{-ms}(1 - e^{-m})/(1 - e^{-m(t+1)})$. For $m = 1/2$ and large $t$, the current
+token gets $1 - e^{-1/2} \approx 0.393$ of the weight, the previous one $0.239$, and so on, each key $e^{-1/2} \approx 0.61$
+times the one after it.
+:::
+
+The window of part 3 is a simple formula. The fourth example evaluates it for the steepest head and a tolerance of one
+percent.
+
+::: {#exm-lng-alibi-window-steep}
+#### The window of the steepest head
+
+For $m = 1/2$, $\kappa = 0$, $\varepsilon = 0.01$: $w = \lceil 2\ln\frac{1}{0.01 \times 0.3935}\rceil =
+\lceil 11.08\rceil = 12$. Whatever the sequence length, this head puts at most $1\%$ of its weight more than eleven tokens
+back, and its output is within $0.02\max\|\mathbf v_u\|$ of a twelve-token window.
+:::
+
+The windows grow quickly as the slope decreases. The fifth example computes them for the eight slopes of
+@exm-lng-alibi-slopes.
+
+::: {#exm-lng-alibi-windows-all}
+#### Windows of the eight heads
+
+With $\kappa = 0$ and $\varepsilon = 0.01$ the windows for the slopes $2^{-1}, \dots, 2^{-8}$ are
+$12, 25, 54, 119, 259, 562, 1212, 2599$. They roughly double with each halving of the slope, plus a logarithmic term.
+:::
+
+The sixth example compares these windows with the training length of the WikiText-103 experiment. It shows the limits of
+the argument.
+
+::: {#exm-lng-alibi-which-heads}
+#### Which heads are windows within $L$
+
+For $L = 512$, the first five heads have $w(0.01) \le 512$, so they are, up to $2\%$ of $\max\|\mathbf v_u\|$, heads with
+trained distances only. The heads with slopes $1/64$, $1/128$ and $1/256$ have windows $562$, $1212$ and $2599$, longer than
+$L$: the proposition does not cover them, and their behaviour at unseen distances is an empirical matter.
+:::
+
+Content scores are not zero in a trained model. The seventh example shows the effect of a bound $\kappa = 2$.
+
+::: {#exm-lng-alibi-kappa}
+#### Content scores lengthen the windows
+
+With $\kappa = 2$ the term $2\kappa/m = 4/m$ is added before rounding: the windows become
+$20, 41, 86, 183, 387, 818, 1724, 3623$. A query whose content strongly favours a distant key can pull weight a long way,
+but only at an exponential cost in the score.
+:::
+
+The bound of part 2 is not sharp, and the eighth example measures the gap in the geometric case. It matters only for the
+steep heads.
+
+::: {#exm-lng-alibi-bound-gap}
+#### How loose the bound is
+
+With $\kappa = 0$ and large $t$ the exact weight beyond distance $w$ is $e^{-mw}$, while the bound is
+$e^{-mw}/(1 - e^{-m})$, too large by the factor $1/(1 - e^{-m})$: $2.54$ for $m = 1/2$ and about $256.5$ for $m = 1/256$.
+For gentle slopes the window from the exact weight is shorter by $\ln(1/(1-e^{-m}))/m$ tokens.
+:::
+
+Press et al. report the full table of perplexities against evaluation length on WikiText-103. The ninth example reads it
+in the light of the proposition.
+
+::: {#exm-lng-alibi-saturation}
+#### Gains that saturate
+
+The ALiBi model trained with $L = 512$ has perplexity $19.73$, $18.81$, $18.50$, $18.48$, $18.40$ at evaluation lengths
+$512$, $1024$, $1536$, $2048$, $3072$ [@pressTrainShortTest2021, App. A.2, Table 5]. Most of the gain comes from the first
+doubling, as expected if most heads see a bounded window and only the gentlest ones reach further.
+:::
+
+A steep head cannot retrieve a distant token, whatever its content says. The last example quantifies this for a key a
+hundred tokens back.
+
+::: {#exm-lng-alibi-retrieval}
+#### A steep head cannot look far
+
+For $m = 1/2$ and $\kappa = 5$, part 1 gives $\alpha_{tu} \le e^{10}e^{-50} = e^{-40} \approx 4 \times 10^{-18}$ at distance
+$100$. Information from a hundred tokens back must reach the query through the gentle heads, or through several layers.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise writes the bias matrix of a short causal sequence. It is the picture of Press et al.'s Figure 3 with
+numbers.
+
+::: {#exr-lng-alibi-bias-matrix}
+#### A bias matrix
+
+Write the $4 \times 4$ matrix of ALiBi biases for slope $m = 1/4$, with $-\infty$ above the diagonal for the causal mask.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The entry $(t, u)$ is $-(t - u)/4$ for $u \le t$:
+$$\begin{pmatrix} 0 & -\infty & -\infty & -\infty \\ -0.25 & 0 & -\infty & -\infty \\ -0.5 & -0.25 & 0 & -\infty \\
+-0.75 & -0.5 & -0.25 & 0 \end{pmatrix}.$$
+It is constant along each diagonal, which is why the bias depends only on the distance.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a tiny ALiBi model and reads the bias it adds to the attention scores of one head on a
+four-token input.
+:::
+::::
+:::
+
+The second exercise computes exact weights in the geometric case. The numbers are small enough to check by hand.
+
+::: {#exr-lng-alibi-exact-weights}
+#### Exact weights
+
+Take $\kappa = 0$ (all content scores equal), $m = \ln 2$ and the query at $t = 3$. Compute the four weights.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The unnormalised weights are $e^{-s\ln 2} = 2^{-s}$ for $s = 0, 1, 2, 3$: $1, 1/2, 1/4, 1/8$, summing to $15/8$. The weights
+are $8/15, 4/15, 2/15, 1/15$ for the keys at $u = 3, 2, 1, 0$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: builds a tiny ALiBi head with zero queries and reads its attention weights on a four-token
+input.
+:::
+::::
+:::
+
+The third exercise checks parts 1 and 2 of the proposition on the weights just computed. It shows how much slack the
+bounds leave in a small case.
+
+::: {#exr-lng-alibi-check-bounds}
+#### The bounds on a small case
+
+For the weights of @exr-lng-alibi-exact-weights, check both inequalities of part 1 for every key, and part 2 with
+$w = 2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $\kappa = 0$ and $1 - e^{-m} = 1/2$, part 1 reads $2^{-s}/2 \le \alpha \le 2^{-s}$. For $s = 0, 1, 2, 3$:
+$0.5 \le 8/15 \approx 0.533 \le 1$, $0.25 \le 0.267 \le 0.5$, $0.125 \le 0.133 \le 0.25$, $0.0625 \le 0.0667 \le 0.125$.
+Part 2 with $w = 2$: the weight at distances $2$ and $3$ is $3/15 = 0.2$, and the bound is $2^{-2}/(1/2) = 0.5$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: reads the weights of the tiny ALiBi head of the previous exercise and checks the two bounds.
+:::
+::::
+:::
+
+The window formula comes from solving the bound of part 2 for $w$. The fourth exercise asks for that derivation and for
+its asymptotic size.
+
+::: {#exr-lng-alibi-window-formula}
+#### Solving for the window
+
+Show that $\frac{e^{2\kappa}e^{-mw}}{1 - e^{-m}} \le \varepsilon$ if and only if
+$w \ge \bigl(2\kappa + \ln\frac{1}{\varepsilon(1 - e^{-m})}\bigr)/m$. Then show that
+$w(\varepsilon) = \frac{2\kappa + \ln(1/(\varepsilon m))}{m} + O(1)$ as $m \to 0$, and check it for $m = 2^{-8}$,
+$\kappa = 0$, $\varepsilon = 0.01$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Taking logarithms, an increasing operation, the inequality is $2\kappa - mw - \ln(1 - e^{-m}) \le \ln\varepsilon$, that is
+$mw \ge 2\kappa + \ln\frac{1}{\varepsilon} + \ln\frac{1}{1-e^{-m}}$; divide by $m > 0$. As $m \to 0$,
+$1 - e^{-m} = m(1 - m/2 + O(m^2))$, so $\ln\frac{1}{1 - e^{-m}} = \ln\frac1m + m/2 + O(m^2)$, and dividing by $m$ gives
+$\ln(1/m)/m + 1/2 + O(m)$; the ceiling adds less than $1$. For $m = 2^{-8}$: $256\ln(25600) \approx 2598.5$, against the
+exact $2599$ of @exm-lng-alibi-windows-all.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: reads the slopes of a tiny ALiBi configuration and computes the window of each head from the
+formula.
+:::
+::::
+:::
+
+Part 3 rests on an identity about the distance between two weight vectors. The fifth exercise isolates it.
+
+::: {#exr-lng-alibi-tv}
+#### Renormalising after truncation
+
+Let $(\alpha_u)$ be a probability vector, $W$ a set of indices with $\sum_{u \notin W}\alpha_u = \varepsilon < 1$, and
+$\alpha^{(W)}_u = \alpha_u/(1-\varepsilon)$ for $u \in W$, $0$ otherwise. Prove $\sum_u |\alpha_u - \alpha^{(W)}_u| =
+2\varepsilon$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For $u \in W$, $|\alpha_u - \alpha_u/(1-\varepsilon)| = \alpha_u\varepsilon/(1-\varepsilon)$, and these sum to
+$(1-\varepsilon)\varepsilon/(1-\varepsilon) = \varepsilon$. For $u \notin W$ the terms are $\alpha_u$, summing to
+$\varepsilon$. The total is $2\varepsilon$; the output bound of part 3 follows by the triangle inequality.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: truncates the attention weights of a tiny ALiBi head to a window, renormalises them and
+measures the $\ell^1$ distance.
+:::
+::::
+:::
+
+The lower bound of part 1 says that ALiBi never silences a key completely. The sixth exercise asks for its proof in
+isolation and for its value in a concrete case.
+
+::: {#exr-lng-alibi-lower}
+#### A key is never ignored
+
+Prove the lower bound of part 1, and evaluate it for $m = 1/256$, $\kappa = 0$ and $s = 3000$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The numerator is at least $e^{-\kappa}e^{-ms}$; the denominator is at most $e^{\kappa}\sum_{s'=0}^{t}e^{-ms'} \le
+e^{\kappa}/(1 - e^{-m})$. The quotient is at least $e^{-2\kappa}(1-e^{-m})e^{-ms}$. For the numbers given:
+$(1 - e^{-1/256})e^{-3000/256} \approx 0.0039 \times 8.1 \times 10^{-6} \approx 3.2 \times 10^{-8}$: small but positive at a
+distance the model of @exm-lng-alibi-which-heads never saw.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: reads the smallest attention weight of the gentlest head of a tiny ALiBi model on a long input
+and compares it with the bound.
+:::
+::::
+:::
+
+Press et al. obtain the slopes for sixteen heads by interpolating those for eight. The seventh exercise shows that the rule
+of @exm-lng-alibi-slopes-general always nests in this way.
+
+::: {#exr-lng-alibi-nested}
+#### Nested slope sets
+
+Show that the slope set for $2h$ heads contains the slope set for $h$ heads, and that each new slope is the geometric
+mean of its two neighbours.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For $2h$ heads the slopes are $2^{-8k/(2h)} = 2^{-4k/h}$, $k = 1, \dots, 2h$. The even $k = 2k'$ give $2^{-8k'/h}$,
+$k' = 1, \dots, h$: the slopes for $h$ heads. An odd $k = 2k' - 1$ gives $2^{-(8k'-4)/h}$, and
+$\sqrt{2^{-8(k'-1)/h}\,2^{-8k'/h}} = 2^{-(8k'-4)/h}$, the geometric mean of its neighbours (with $2^0 = 1$ for $k' = 1$).
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: reads the slopes of tiny ALiBi configurations with $8$ and $16$ heads and checks the inclusion.
+:::
+::::
+:::
+
+A deep model can carry information further than one window by passing it from layer to layer. The eighth exercise bounds
+this reach when the windows are exact.
+
+::: {#exr-lng-alibi-depth-reach}
+#### Reach through depth
+
+In a stack of $D$ attention layers in which every head attends only to distances $s < w$, with position-wise maps between
+them, show that the output at position $t$ depends only on the tokens at positions $t - D(w-1), \dots, t$. Evaluate the
+reach for $D = 16$, the depth of the WikiText-103 model of Press et al. [@pressTrainShortTest2021, Sec. 2.1], and
+$w = 12$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By induction on the layer $l$: after $l$ layers, the vector at position $t$ depends only on the tokens at
+$t - l(w-1), \dots, t$. For $l = 0$ it is the token itself. A layer mixes position $t$ with positions $t - w + 1, \dots, t$,
+each of which, by the hypothesis, depends on tokens back to $t - w + 1 - (l-1)(w-1) = t - l(w-1)$; position-wise maps add no
+dependence. For $D = 16$ and $w = 12$ the reach is $16 \times 11 = 176$ tokens.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: trains a tiny model with sliding-window attention and measures the gradient of an output with
+respect to the input embeddings at increasing distances.
+:::
+::::
+:::
+
+The ninth exercise turns part 2 into a statement about a whole layer. A layer is as long-sighted as its gentlest head.
+
+::: {#exr-lng-alibi-layer}
+#### The window of a layer
+
+A layer has $h$ ALiBi heads with the slopes of @exm-lng-alibi-slopes-general and a common bound $\kappa$. Show that the
+smallest $w$ that makes every head's weight beyond $w$ at most $\varepsilon$, by part 2, is the window of the head with
+slope $2^{-8}$, and compute it for $\kappa = 0$, $\varepsilon = 0.01$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The window $w(\varepsilon) = (2\kappa + \ln\frac{1}{\varepsilon} + \ln\frac{1}{1-e^{-m}})/m$, before the ceiling, decreases
+in $m$: each of the three terms in the numerator is nonincreasing in $m$, and the division by $m$ makes the quotient
+decrease. The largest window is therefore that of the smallest slope, which is $2^{-8}$ for every $h$. For $\kappa = 0$ and
+$\varepsilon = 0.01$ it is $2599$, from @exm-lng-alibi-windows-all.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: computes the windows of all heads of a tiny ALiBi configuration and reports the largest.
+:::
+::::
+:::
+
+The last exercise compares an ALiBi head on a long input with the same head on a truncated input. It shows that
+extrapolating is, for a head covered by the proposition, almost the same as reading only the last $L$ tokens.
+
+::: {#exr-lng-alibi-vs-truncation}
+#### Extrapolation is almost truncation
+
+Let a head satisfy the hypotheses of the proposition with $w(\varepsilon) \le L$, and let its scores and values at the
+last $L$ positions be the same whether the input has $n > L$ tokens or only its last $L$ tokens (as in a first layer
+without position vectors). Show that its output at the last position differs between the two inputs by at most
+$4\varepsilon\max\|\mathbf v_u\|$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $t$ be the last position. In both inputs the keys at distances $s < w(\varepsilon) \le L$ are among the last $L$
+tokens, with the same scores and values, so the restricted outputs $\mathbf o_t^{(w)}$ coincide. By part 3 each full output
+is within $2\varepsilon\max\|\mathbf v_u\|$ of it (the bound of part 2 holds for both inputs, since it does not depend on
+the length). The triangle inequality gives $4\varepsilon\max\|\mathbf v_u\|$. So the gains of @exm-lng-alibi-saturation must come from the heads that the proposition does not cover and from deeper
+layers, whose inputs differ between the two cases.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25, #21: runs the first layer of a tiny ALiBi model on a long input and on its last $L$ tokens and
+compares the outputs of each head at the last position.
+:::
+::::
+:::
+::::
+
+## Position interpolation
+
+Most pretrained models use rotary positions, which do not extrapolate (@exm-lng-chen-baseline), and retraining them on
+long sequences from scratch is expensive. Chen et al. observed that a rotary encoding is defined at every real position,
+not only at integers, so a longer sequence can be squeezed into the trained range instead of being run beyond it
+[@chenExtendingContextWindow2023, Sec. 2.3]. The definition keeps the architecture and the weights and changes only the
+positions fed to the rotary map, after which a short fine-tuning adapts the model.
+
+:::: {.statement-box}
+::: {#def-lng-position-interpolation}
+#### Position interpolation
+
+Let a model with rotary positions (@def-pos-rope) be trained with context length $L$, and let $L' > L$ be a target length,
+with **extension ratio** $r = L'/L$. **Position interpolation** replaces, in every attention layer, the rotation of the
+query or key at position $t \in \{0, \dots, L'-1\}$ by the rotation at the real position $t/r \in [0, L)$; equivalently,
+it divides every frequency $\theta_c$ by $r$. The resulting model is then fine-tuned with the next-token objective on
+sequences of length $L'$ [@chenExtendingContextWindow2023, Eq. 4].
+:::
+
+::::
+
+Since a rotary score depends on the positions only through their difference, position interpolation turns the score
+function $a(s)$ of a query and a key into $a(s/r)$, as an exercise below proves: every distance $s \in \{0, \dots, L'-1\}$ is
+evaluated at $s/r \in [0, L)$, between two integer distances that the model has seen.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example is the case drawn by Chen et al., doubling the window of a model trained on $2048$ tokens. It shows the
+map on positions and on distances.
+
+::: {#exm-lng-pi-double}
+#### Doubling the window
+
+With $L = 2048$ and $L' = 4096$, $r = 2$. The token at position $3000$ is rotated as if it were at $1500$, and two tokens
+$3$ apart are rotated as if $1.5$ apart [@chenExtendingContextWindow2023, Fig. 1]. All positions now lie in $[0, 2048)$,
+the trained range.
+:::
+
+The largest extension that Chen et al. report is sixteenfold. The second example gives the map in that case.
+
+::: {#exm-lng-pi-sixteen}
+#### Sixteen times the window
+
+From $2048$ to $32768$ tokens, $r = 16$. Adjacent tokens are $1/16$ apart after interpolation, and the largest distance
+$32767$ becomes $32767/16 \approx 2047.94$, just below $L$. Chen et al. extend 7B and 13B LLaMA models to this window, and larger
+ones to shorter windows, with about $1000$ fine-tuning steps [@chenExtendingContextWindow2023, Sec. 1 and 3.1, Table 1].
+:::
+
+Dividing positions by $r$ is the same as dividing frequencies. The third example reads the new frequencies for the head
+dimension of the LLaMA setting.
+
+::: {#exm-lng-pi-frequencies}
+#### New frequencies
+
+For $d_k = 128$, $b = 10^4$ and $r = 16$, the fastest pair turns by $1/16$ radian per token instead of $1$, and the slowest by
+$1.155 \times 10^{-4}/16 \approx 7.2 \times 10^{-6}$. Over $L' = 32768$ tokens the slowest pair covers
+$32767 \times 7.2 \times 10^{-6} \approx 0.236$ radians, the same arc as over $2048$ tokens without interpolation
+(@exm-lng-slow-pair).
+:::
+
+Interpolation leaves every pair inside its trained arc, which is the point of the method. The fourth example compares
+this with the slow pairs of @prp-lng-unseen-positions.
+
+::: {#exm-lng-pi-no-new-angles}
+#### The slow pairs stay in their arcs
+
+Without interpolation, the $23$ slow pairs of @exm-lng-count-slow-pairs produce angles outside their trained arcs as soon
+as $s \ge 2048$. With $r = 16$, pair $c$ reaches at most $(L'-1)\theta_c/r = (L - 1/r)\theta_c$, beyond the trained
+$(L-1)\theta_c$ by less than one trained step $\theta_c$, as an exercise below proves.
+:::
+
+The fifth example records what interpolation achieves on language modelling. It compares it with fine-tuning the
+model on long sequences without changing the positions.
+
+::: {#exm-lng-pi-perplexity}
+#### Perplexity at long lengths
+
+On PG-19, a 7B model extended to $8192$ tokens has perplexity $6.95$ at length $8192$ with interpolation and $7.69$ with
+direct fine-tuning; extended to $32768$ with interpolation it reaches $6.77$ at length $32768$, against $7.20$ for the
+original model at $2048$ [@chenExtendingContextWindow2023, Table 1]. The interpolated models use the extra context; the
+directly fine-tuned one gets worse with it.
+:::
+
+Interpolation works even before fine-tuning, though not well. The sixth example follows the perplexity through the first
+thousand steps.
+
+::: {#exm-lng-pi-steps}
+#### How fast fine-tuning adapts
+
+At $8192$ tokens, the interpolated 7B model has perplexity $16.10$ with no fine-tuning, $7.12$ after $200$ steps and
+$6.95$ after $1000$; direct extrapolation gives more than $10^3$ [@chenExtendingContextWindow2023, Table 3]. After $200$
+steps the model already beats the original model at its own length.
+:::
+
+Direct fine-tuning on long sequences is the alternative that interpolation replaces. The seventh example shows how slowly it
+works.
+
+::: {#exm-lng-direct-ft}
+#### Direct fine-tuning adapts slowly
+
+Fine-tuning a model on longer sequences without changing the positions raised its effective context window only from
+$2048$ to $2560$ tokens after more than $10\,000$ batches [@chenExtendingContextWindow2023, Sec. 1]. The model has to learn
+the values of the encoding at unseen distances, which interpolation never asks of it.
+:::
+
+Interpolation has a small cost inside the original window. The eighth example records it and its explanation.
+
+::: {#exm-lng-pi-short-cost}
+#### A small loss at short lengths
+
+On the Proof-pile data, the interpolated models are $0.01$ to $0.05$ perplexity worse than the originals at length $2048$
+[@chenExtendingContextWindow2023, Sec. 3.2]. Chen et al. attribute it to the squeezing: the $2048$ positions of a short input
+now lie in $[0, 2048/r)$, a much narrower region than in pretraining.
+:::
+
+A longer window is also a more expensive one, whatever encoding is used. The ninth example applies the costs discussed in
+the last unit of this section to a sixteenfold extension.
+
+::: {#exm-lng-pi-cost}
+#### The price of sixteen times the window
+
+From $2048$ to $32768$ tokens, the cost of the attention scores of one full sequence grows by $16^2 = 256$ and the
+key-value cache by $16$ (@sec-attention-variants). For $D = 32$ layers, $h_{\text{kv}} = 32$ key-value heads of dimension
+$d_k = 128$ and $2$ bytes per number, $M_{\text{KV}} = 2 \times 32 \times 32 \times 128 \times 2 = 524\,288$ bytes per
+token, so $1$ GiB at $2048$ tokens and $16$ GiB at $32768$.
+:::
+
+Interpolation relies on the encoding being defined between integers. The last example contrasts the rotary encoding with a
+learned table, which is not.
+
+::: {#exm-lng-pi-learned}
+#### Interpolating a table
+
+A learned table has rows at integer positions only, so the position $t/r$ has no row; one would have to define, for
+example, $\mathbf p_{t/r}$ by linear interpolation of the two neighbouring rows. The rotary map needs no such choice: it
+is defined at every real position by the same formula, and interpolation "does not introduce extra weight, or modify the
+model architecture in any way" [@chenExtendingContextWindow2023, Sec. 2.3].
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise applies the definition directly. It asks for the positions and distances after a fourfold extension.
+
+::: {#exr-lng-pi-fourfold}
+#### A fourfold extension
+
+A model trained with $L = 4096$ is extended to $L' = 16384$ by position interpolation. Find $r$, the interpolated position
+of the token at $10\,000$, and the largest interpolated distance.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$r = 16384/4096 = 4$. The token at $10\,000$ is rotated as if at $2500$. The largest distance $16383$ becomes
+$16383/4 = 4095.75$, inside $[0, 4096)$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #34: loads SmolLM2-135M with a linear RoPE scaling factor of $4$ and reports the effective positions of a
+few tokens.
+:::
+::::
+:::
+
+The second exercise proves the claim made after the definition. It is the reason why interpolation can be studied
+through a function of one variable.
+
+::: {#exr-lng-pi-score}
+#### The interpolated score
+
+Use the rotary score of @def-pos-rope, written as $a(t - u) = \operatorname{Re}\sum_c h_c e^{i(t-u)\theta_c}$ with
+$h_c$ depending only on the query and key vectors, to show that after position interpolation the score of positions
+$t, u$ is $a((t-u)/r)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Interpolation rotates the query by the angles $t\theta_c/r$ and the key by $u\theta_c/r$. The rotary score depends on the two
+angles only through their difference, $(t - u)\theta_c/r$, and is
+$\operatorname{Re}\sum_c h_c e^{i(t-u)\theta_c/r} = \operatorname{Re}\sum_c h_c e^{i((t-u)/r)\theta_c} = a((t-u)/r)$, with
+the same $h_c$, since interpolation does not change the query and key vectors.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #34, #21: reads one head's attention scores of SmolLM2-135M with and without a RoPE scaling factor of $2$
+and checks that the scaled scores at distance $2s$ equal the unscaled ones at distance $s$.
+:::
+::::
+:::
+
+The third exercise looks at the largest distance after interpolation. It sits just beyond the largest trained distance.
+
+::: {#exr-lng-pi-max-distance}
+#### The largest interpolated distance
+
+Show that the largest interpolated distance is $L - 1/r$, and that it lies in $(L-1, L)$ when $r > 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The largest distance in a sequence of $L'$ tokens is $L' - 1$, and $(L'-1)/r = L'/r - 1/r = L - 1/r$. For $r > 1$,
+$0 < 1/r < 1$, so $L - 1 < L - 1/r < L$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #34: loads SmolLM2-135M with a RoPE scaling factor and reports the effective position of the last token
+of a full-length input.
+:::
+::::
+:::
+
+The extension ratio need not be an integer. The fourth exercise computes the map for a ratio that is not.
+
+::: {#exr-lng-pi-fractional}
+#### A fractional ratio
+
+A model trained with $L = 2048$ is to read $L' = 3000$ tokens. Find $r$, the interpolated position of the last token, and
+the interpolated distance between two adjacent tokens.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$r = 3000/2048 \approx 1.465$. The last token, at $2999$, is rotated as if at $2999/1.465 \approx 2047.32$, and adjacent
+tokens are $1/r \approx 0.683$ apart.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #34: loads SmolLM2-135M with a fractional RoPE scaling factor and reports the effective positions.
+:::
+::::
+:::
+
+A longer window is paid for in compute and memory. The fifth exercise computes both ratios for the extension of
+@exm-lng-pi-sixteen and the effect of fewer key-value heads, which @sec-attention-variants studies.
+
+::: {#exr-lng-pi-cost}
+#### Compute and memory of a longer window
+
+For the extension from $2048$ to $32768$ tokens, give the factors by which the attention-score cost of a full sequence and
+the key-value cache grow. Recompute the cache of @exm-lng-pi-cost at $32768$ tokens with $h_{\text{kv}} = 8$ key-value
+heads instead of $32$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The score cost is quadratic in the length: $(32768/2048)^2 = 256$. The cache is linear: $16$. With $h_{\text{kv}} = 8$ the
+cache per token is $2 \times 32 \times 8 \times 128 \times 2 = 131\,072$ bytes, so $32768 \times 131\,072$ bytes $= 4$ GiB
+instead of $16$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #23: reports the key-value cache size of SmolLM2-135M at two context lengths and checks the linear
+growth.
+:::
+::::
+:::
+
+Interpolation makes adjacent tokens closer, which may make them harder to tell apart. The sixth exercise bounds how much
+the score can change between adjacent interpolated distances.
+
+::: {#exr-lng-pi-resolution}
+#### Adjacent tokens become close
+
+Show that $|a'(s)| \le \max_c|h_c|\sum_c\theta_c$, and deduce that the interpolated scores of two adjacent distances differ
+by at most $\max_c|h_c|\sum_c\theta_c/r$. Evaluate $\sum_c\theta_c$ for $d_k = 128$, $b = 10^4$ and the bound for $r = 16$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$a'(s) = \operatorname{Re}\sum_c h_c\,i\theta_c e^{is\theta_c}$, so $|a'(s)| \le \sum_c|h_c|\theta_c \le
+\max_c|h_c|\sum_c\theta_c$. Adjacent interpolated distances are $1/r$ apart, and the mean value theorem gives a difference
+of at most $\max_c|h_c|\sum_c\theta_c/r$. Here $\sum_{c=0}^{63}10^{-4c/64} = (1 - 10^{-4})/(1 - 10^{-1/16}) \approx 7.46$,
+so the bound is $7.46/16 \approx 0.47$ times $\max_c|h_c|$, against $7.46$ times without interpolation.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #34, #21: reads the attention scores of one head of SmolLM2-135M with a RoPE scaling factor of $16$ and
+measures the largest difference between adjacent distances.
+:::
+::::
+:::
+
+Not every interpolated distance lies between two trained integer distances. The seventh exercise counts the exceptions,
+which sit at the very end of the range.
+
+::: {#exr-lng-pi-edge}
+#### Distances beyond the last trained one
+
+Show that the distances $s' \in \{0, \dots, L'-1\}$ whose interpolated value $s'/r$ exceeds $L - 1$ are those with
+$s' > L' - r$, that there are $\lceil r\rceil - 1$ of them, and that their upper integer neighbour $L$ is not a trained
+distance. How many are there for $r = 16$?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$s'/r > L - 1$ is equivalent to $s' > r(L-1) = L' - r$. The integers $s'$ with $L' - r < s' \le L' - 1$ number
+$(L' - 1) - \lfloor L' - r\rfloor = (L'-1) - (L' - \lceil r\rceil) = \lceil r\rceil - 1$, since $L'$ is an integer. Their
+interpolated values lie in $(L-1, L - 1/r]$, so the integer above them is $L$, a distance absent from training sequences of
+length $L$. For $r = 16$ there are $15$ such distances, out of $32768$. The theorem of the next unit still bounds their interpolation
+error, but one of the two grid values is not one that training has controlled.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #34: lists, for SmolLM2-135M with a RoPE scaling factor of $16$, the effective distances that exceed the
+original maximum.
+:::
+::::
+:::
+
+Interpolation keeps every pair close to its trained arc. The eighth exercise proves the bound of @exm-lng-pi-no-new-angles.
+
+::: {#exr-lng-pi-overshoot}
+#### The overshoot is less than one step
+
+Show that after interpolation the angles of pair $c$ lie in $[0, (L - 1/r)\theta_c]$, and that this arc exceeds the trained
+arc $[0, (L-1)\theta_c]$ by $(1 - 1/r)\theta_c < \theta_c$. Compare with the arc $[0, (L'-1)\theta_c]$ of direct
+extrapolation for $L = 2048$, $r = 16$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The interpolated angle at distance $s'$ is $s'\theta_c/r$, at most $(L'-1)\theta_c/r = (L - 1/r)\theta_c$ by
+@exr-lng-pi-max-distance. The excess over $(L-1)\theta_c$ is $(1 - 1/r)\theta_c$, less than $\theta_c$, the angle between
+two adjacent trained distances. Direct extrapolation reaches $(L'-1)\theta_c = 32767\,\theta_c$, about $16$ times the trained
+$2047\,\theta_c$; interpolation reaches $2047.94\,\theta_c$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #34: computes the largest rotary angle of every pair of SmolLM2-135M with and without a RoPE scaling
+factor, on a full-length input.
+:::
+::::
+:::
+
+The theorem of the next unit bounds the interpolation error by a multiple of $(s - s_1)(s_2 - s)$, where $s_1, s_2$ are
+the integers around $s$. The ninth exercise finds the worst value of this product over the distances that interpolation
+actually produces.
+
+::: {#exr-lng-pi-grid}
+#### The worst fractional part
+
+For an integer $r \ge 2$, an interpolated distance $s'/r$ has fractional part $\varphi \in \{0, 1/r, \dots, (r-1)/r\}$, and
+$(s - s_1)(s_2 - s) = \varphi(1 - \varphi)$ with $s_1 = \lfloor s\rfloor$, $s_2 = s_1 + 1$. Show that the largest value of
+$\varphi(1-\varphi)$ over these fractional parts is $1/4$ for even $r$ and $(r^2-1)/(4r^2)$ for odd $r$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With $\varphi = k/r$, $\varphi(1-\varphi) = k(r-k)/r^2$, a concave function of $k$ maximal at $k = r/2$. For even $r$ that
+value is allowed and gives $1/4$. For odd $r$ the closest allowed values are $k = (r \pm 1)/2$, both giving
+$\frac{(r-1)(r+1)}{4r^2} = \frac{r^2-1}{4r^2}$; for $r = 3$ this is $2/9$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #34: lists the fractional parts of the effective distances of SmolLM2-135M with RoPE scaling factors $3$
+and $4$ and reports the largest $\varphi(1-\varphi)$.
+:::
+::::
+:::
+
+Interpolation divides every frequency by the same $r$. The last exercise shows that this cannot be obtained by changing the
+base $b$ alone, which distinguishes it from methods that rescale the base.
+
+::: {#exr-lng-pi-not-base}
+#### Interpolation is not a change of base
+
+Show that the interpolated frequencies $\theta_c/r = r^{-1}b^{-2c/d_k}$ form a geometric sequence with the same ratio as
+before, and that for $r > 1$ there is no base $b'$ with $b'^{-2c/d_k} = \theta_c/r$ for all $c$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The ratio of consecutive terms is $\frac{r^{-1}b^{-2(c+1)/d_k}}{r^{-1}b^{-2c/d_k}} = b^{-2/d_k}$, as before; only the first
+term changes, from $1$ to $1/r$. A base $b'$ gives the frequency $b'^{0} = 1$ at $c = 0$, while the interpolated frequency is
+$1/r \ne 1$; no $b'$ matches already at $c = 0$. A change of base keeps the fastest pair and slows the others, while
+interpolation slows all pairs by the same factor.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #34: reads the rotary frequencies of SmolLM2-135M with linear RoPE scaling and checks their first term
+and ratio.
+:::
+::::
+:::
+::::
+
+## The interpolation bound
+
+Why should a model adapt to interpolated positions in a thousand steps when it cannot use extrapolated ones at all? Chen et
+al. answer with a comparison of two bounds on the rotary score function. Between two trained distances the score cannot
+stray far from the straight line joining its values there, by a constant that depends only on the frequencies; beyond the
+trained range the best available bound is much larger [@chenExtendingContextWindow2023, Sec. 2.3]. The theorem states
+both bounds. Its first part is Theorem 2.1 of Chen et al. with a corrected constant: the step that bounds the sum of the
+squared frequencies in their proof [@chenExtendingContextWindow2023, App. A, Eq. 14] uses the inequality
+$b^x \le 1 + x\ln b$ for $x < 0$, which is reversed, as an exercise below shows, and an example below exhibits coefficients for
+which the bound they state fails. The proof below follows theirs and replaces that step. The second part is the
+bound of Su et al. [@suRoFormerEnhancedTransformer2021, Sec. 3.4.3], which Chen et al. use for comparison; it is item 3
+of @thm-pos-rope-decay, with $\Gamma(s) = \frac{d_k}{2}A(s)$, and its short proof is repeated here for real $s$.
+
+:::: {.statement-box}
+::: {#thm-lng-interpolation-bound}
+#### Interpolation and extrapolation bounds for rotary scores
+
+Let $b > 1$, $\theta_c = b^{-2c/d_k}$ for $c = 0, \dots, d_k/2 - 1$, let $h_0, \dots, h_{d_k/2-1}$ be complex numbers, and
+let
+$$a(s) = \operatorname{Re}\sum_{c=0}^{d_k/2-1} h_c e^{is\theta_c}, \qquad s \in \mathbb R,$$
+be the rotary score of a query and a key at distance $s$ (item 1 of @thm-pos-rope-decay, with $h_c$ the product of the
+$c$-th complex coordinate of the query and the conjugate of that of the key, as there and in Chen et al.'s Eq. 2). Write
+$\Theta_2 = \sum_c\theta_c^2 = (1 - b^{-2})/(1 - b^{-4/d_k})$.
+
+1. **Interpolation bound.** For $s_1 < s_2$, $s \in [s_1, s_2]$ and the linear interpolation
+   $a_{\text{lin}}(s) = \frac{(s_2 - s)a(s_1) + (s - s_1)a(s_2)}{s_2 - s_1}$,
+   $$|a(s) - a_{\text{lin}}(s)| \le \frac{\Theta_2}{2}\Bigl(\max_c|h_c|\Bigr)(s - s_1)(s_2 - s)
+   \le \frac{d_k + 4\ln b}{8\ln b}\Bigl(\max_c|h_c|\Bigr)(s - s_1)(s_2 - s).$$
+2. **Extrapolation bound.** With $h_{d_k/2} = 0$, $S_k(s) = \sum_{c=0}^{k-1}e^{is\theta_c}$ and
+   $\Gamma(s) = \sum_{k=1}^{d_k/2}|S_k(s)|$, for every $s \in \mathbb R$,
+   $$|a(s)| \le \Bigl(\max_{0 \le c < d_k/2}|h_{c+1} - h_c|\Bigr)\Gamma(s) \le 2\Bigl(\max_c|h_c|\Bigr)\Gamma(s).$$
+:::
+
+::::
+
+*Proof.* (1) The function $a$ is real and infinitely differentiable. By Taylor's theorem with the Lagrange remainder there
+are $\xi_1 \in [s_1, s]$ and $\xi_2 \in [s, s_2]$ with
+$$a(s_1) = a(s) + a'(s)(s_1 - s) + \tfrac12 a''(\xi_1)(s - s_1)^2, \qquad
+a(s_2) = a(s) + a'(s)(s_2 - s) + \tfrac12 a''(\xi_2)(s_2 - s)^2.$$
+Multiply the first identity by $s_2 - s$, the second by $s - s_1$, and add. The terms in $a'(s)$ cancel, because
+$(s_1 - s)(s_2 - s) + (s_2 - s)(s - s_1) = 0$, and dividing by $s_2 - s_1$ gives
+$$a_{\text{lin}}(s) - a(s) = \frac{(s - s_1)(s_2 - s)}{2(s_2 - s_1)}\bigl[a''(\xi_1)(s - s_1) + a''(\xi_2)(s_2 - s)\bigr].$$
+Next, $a''(x) = \operatorname{Re}\sum_c h_c(i\theta_c)^2e^{ix\theta_c} = -\operatorname{Re}\sum_c h_c\theta_c^2e^{ix\theta_c}$,
+and since $|\operatorname{Re} z| \le |z|$,
+$$|a''(x)| \le \sum_c|h_c|\theta_c^2 \le \Bigl(\max_c|h_c|\Bigr)\Theta_2 =: M \quad \text{for every } x.$$
+Hence $|a(s) - a_{\text{lin}}(s)| \le \frac{(s-s_1)(s_2-s)}{2(s_2-s_1)}M\bigl[(s - s_1) + (s_2 - s)\bigr] =
+\frac M2(s - s_1)(s_2 - s)$, the first inequality. The closed form of $\Theta_2$ is the sum of the geometric sequence
+$\theta_c^2 = q^c$ with $q = b^{-4/d_k}$ and $d_k/2$ terms. For the second inequality, $x \mapsto b^{-4x/d_k}$ is
+decreasing, so $b^{-4c/d_k} \le \int_{c-1}^{c}b^{-4x/d_k}\,dx$ for $c \ge 1$, and
+$$\Theta_2 \le 1 + \int_0^\infty b^{-4x/d_k}\,dx = 1 + \frac{d_k}{4\ln b} = \frac{d_k + 4\ln b}{4\ln b};$$
+multiplying by $\frac12\max_c|h_c|(s-s_1)(s_2-s)$ gives the stated constant.
+
+(2) Write $N = d_k/2$ and $S_0 = 0$, so $e^{is\theta_c} = S_{c+1}(s) - S_c(s)$. Summation by parts gives
+$$\sum_{c=0}^{N-1}h_c\bigl(S_{c+1} - S_c\bigr) = \sum_{c=0}^{N-1}h_cS_{c+1} - \sum_{c=1}^{N-1}h_cS_c
+= \sum_{c=0}^{N-1}h_cS_{c+1} - \sum_{c=0}^{N-2}h_{c+1}S_{c+1} = -\sum_{c=0}^{N-1}(h_{c+1} - h_c)S_{c+1},$$
+using $h_N = 0$ to add the term $c = N - 1$ to the second sum. Taking absolute values,
+$|a(s)| \le \bigl|\sum_c h_ce^{is\theta_c}\bigr| \le \max_c|h_{c+1} - h_c|\sum_{k=1}^{N}|S_k(s)|$, and
+$|h_{c+1} - h_c| \le |h_{c+1}| + |h_c| \le 2\max_c|h_c|$. $\square$
+
+What the theorem compares is two upper bounds, not two errors. On the interpolated distances of
+@def-lng-position-interpolation, with $s_2 - s_1 = 1$, the first bound is at most $\Theta_2\max_c|h_c|/8$. Chen et al.
+observe numerically that $\Gamma(s) \ge d_k$ in the LLaMA setting, so the second bound is at least $2d_k\max_c|h_c|$
+[@chenExtendingContextWindow2023, Sec. 2.3 and App. B]. With $d_k = 128$ and $b = 10^4$ the ratio is at least
+$16d_k/\Theta_2 \approx 512$; Chen et al. state "at least $2 \cdot 294.73 \sim 600$", the value their uncorrected constant
+gives. The values of $a$ on the trained integers are assumed to "behave well", which training enforces but the theorem
+does not prove.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example is the smallest rotary head, one pair. The score is then a single cosine and the error can be computed
+exactly.
+
+::: {#exm-lng-one-pair}
+#### One pair
+
+For $d_k = 2$, $\theta_0 = 1$ and $\Theta_2 = 1$, so $a(s) = |h_0|\cos(s + \phi)$. With $h_0 = 1$, $s_1 = 0$, $s_2 = 1$ and
+$s = 1/2$: $a(1/2) = \cos 0.5 \approx 0.8776$, $a_{\text{lin}}(1/2) = (1 + \cos 1)/2 \approx 0.7702$, an error of $0.1074$,
+below the bound $\frac12 \cdot \frac14 = 0.125$.
+:::
+
+For a realistic head the constant $\Theta_2$ is close to $4$. The second example computes it and compares the three
+constants in play.
+
+::: {#exm-lng-theta2}
+#### The constant for a realistic head
+
+For $d_k = 128$, $b = 10^4$: $\Theta_2 = (1 - 10^{-8})/(1 - 10^{-1/8}) \approx 3.998$. The integral bound gives
+$1 + 128/(4\ln 10^4) \approx 4.474$. Chen et al.'s constant corresponds to $d_k/(4\ln b) \approx 3.474$, smaller than the
+true $\Theta_2$, which is the symptom of the reversed inequality.
+:::
+
+A constant smaller than $\Theta_2$ can fail. The third example exhibits coefficients for which Chen et al.'s stated bound
+is violated and the corrected one holds.
+
+::: {#exm-lng-chen-counterexample}
+#### The uncorrected bound fails
+
+Take $d_k = 128$, $b = 10^4$, all $h_c = 1$, $s_1 = 0$, $s_2 = 1$, $s = 1/2$. Then
+$|a(1/2) - a_{\text{lin}}(1/2)| = \sum_c\bigl(\cos(\theta_c/2) - \tfrac12(1 + \cos\theta_c)\bigr) \approx 0.4593$. Chen et al.'s
+bound $d_k(s-s_1)(s_2-s)/(8\ln b)$ gives $0.4343$, which is smaller; the corrected bound $\Theta_2/8 \approx 0.4998$ holds.
+:::
+
+Under position interpolation with $r = 2$ every distance is an integer or a half-integer. The fourth example evaluates
+the bound at the worst of them.
+
+::: {#exm-lng-bound-r2}
+#### The bound for a doubled window
+
+With $r = 2$, the odd distances $s'$ give $s = s'/2$ halfway between two integers, where $(s - s_1)(s_2 - s) = 1/4$. For
+$d_k = 128$, $b = 10^4$ the bound is $3.998/8 \approx 0.50$ times $\max_c|h_c|$, the largest value the theorem allows for any
+$r$.
+:::
+
+For odd ratios the midpoint is never reached. The fifth example uses @exr-lng-pi-grid for $r = 3$.
+
+::: {#exm-lng-bound-r3}
+#### An odd ratio
+
+With $r = 3$ the fractional parts are $0, 1/3, 2/3$, and the largest $(s - s_1)(s_2 - s)$ is $2/9$. The bound is
+$\frac{3.998}{2} \cdot \frac29 \approx 0.444$ times $\max_c|h_c|$, about $11\%$ below the midpoint value.
+:::
+
+The extrapolation bound is a different kind of statement, valid at every distance. The sixth example evaluates it at
+$s = 0$, where every $S_k$ is as large as possible.
+
+::: {#exm-lng-gamma-zero}
+#### The extrapolation bound at distance zero
+
+At $s = 0$, $S_k(0) = k$, so $\Gamma(0) = \sum_{k=1}^{d_k/2}k = d_k(d_k + 2)/8$, which is $2080$ for $d_k = 128$; the bound is
+$4160\max_c|h_c|$. The trivial bound $|a(s)| \le \sum_c|h_c| \le 64\max_c|h_c|$ is far better here: the Abel bound is useful
+only where $\Gamma(s)$ has decayed.
+:::
+
+Chen et al. check numerically how far $\Gamma$ decays. The seventh example reproduces their observation over twice the
+trained range.
+
+::: {#exm-lng-gamma-min}
+#### How small $\Gamma$ gets
+
+For $d_k = 128$, $b = 10^4$ and integer $s$ from $1$ to $4095$, the smallest value of $\Gamma(s)/d_k$ is about $1.12$, and
+$\Gamma(0)/d_k = 16.25$. This agrees with Chen et al.'s plot of $\Gamma(s)/d_k$, which stays above $1$
+[@chenExtendingContextWindow2023, App. B, Fig. 5].
+:::
+
+With these numbers the comparison of the two bounds is a ratio. The eighth example computes it with the exact $\Theta_2$
+and compares it with the figure that Chen et al. state.
+
+::: {#exm-lng-ratio}
+#### About five hundred, not six hundred
+
+The extrapolation bound is at least $2 \times 1.12 \times 128 \approx 286$ times $\max_c|h_c|$ on $1 \le s \le 4095$, and
+the interpolation bound at most $0.50$ times $\max_c|h_c|$. With $\Gamma(s) \ge d_k$ as Chen et al. use, the ratio is at
+least $16 \times 128/3.998 \approx 512$, against their "$\sim 600$".
+:::
+
+Bounds over all coefficients hide what typical coefficients do. The ninth example reproduces the experiment of Chen et al.'s
+Figure 2, a score function fitted to random values at the trained distances.
+
+::: {#exm-lng-fitted-score}
+#### A fitted score function
+
+Fitting the $128$ real coefficients of $a$, for $d_k = 128$ and $b = 10^4$, by least squares to random normal values at
+$s = 0, \dots, 2047$ gives a function bounded by $0.59$ on the trained range and reaching about $2 \times 10^9$ beyond it,
+while it is smooth between integers (@fig-lng-fitted-score). Chen et al. report the same picture, with values beyond
+$8000$ [@chenExtendingContextWindow2023, Fig. 2]; the size of the blow-up depends on the random draw, its presence does
+not.
+
+![A rotary score function fitted to random values at the distances $0$ to $2047$: its absolute value on a log scale (left),
+small on the trained range and huge beyond it. Between the integer distances $25$ and $75$ (right) it is smooth.](figures/lng-fitted-score.svg){#fig-lng-fitted-score width=95%}
+:::
+
+The last example applies the theorem to a small open model. Its head dimension and base differ from the LLaMA setting, and
+so does the ratio.
+
+::: {#exm-lng-smollm-bounds}
+#### The bounds for SmolLM2-135M
+
+With $d_k = 64$ and $b = 10^5$ (@exm-lng-smollm-pairs), $\Theta_2 = 1/(1 - 10^{-5/16}) \approx 1.949$ up to a factor
+$1 - 10^{-10}$, and the interpolation bound at a midpoint is $0.244\max_c|h_c|$. Over $1 \le s \le 16383$ the smallest
+$\Gamma(s)/d_k$ is about $0.68$, below $1$: Chen et al.'s numerical observation is specific to their setting. The ratio of the
+two bounds is still at least $2 \times 0.68 \times 64/0.244 \approx 358$.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks the interpolation bound away from the midpoint. It uses the one-pair head of @exm-lng-one-pair.
+
+::: {#exr-lng-one-pair-quarter}
+#### One pair at a quarter
+
+For $d_k = 2$, $h_0 = 1$, $s_1 = 0$, $s_2 = 1$, compute $|a(1/4) - a_{\text{lin}}(1/4)|$ and compare it with the bound.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$a(1/4) = \cos 0.25 \approx 0.9689$ and $a_{\text{lin}}(1/4) = \frac34 + \frac14\cos 1 \approx 0.8851$, an error of $0.0838$.
+The bound is $\frac12 \cdot \frac14 \cdot \frac34 = 0.09375$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a tiny rotary head with $d_k = 2$, evaluates its score between the distances $0$ and $1$ and
+compares the error with the bound.
+:::
+::::
+:::
+
+The constant $\max_c|h_c|$ depends on the query and the key. The second exercise relates it to their norms.
+
+::: {#exr-lng-h-norms}
+#### The coefficients and the norms
+
+With $q_{(c)}, k_{(c)} \in \mathbb C$ the $c$-th complex coordinates of $\mathbf q, \mathbf k \in \mathbb R^{d_k}$ and
+$h_c = q_{(c)}\overline{k_{(c)}}$, show that $|h_c| = |q_{(c)}||k_{(c)}|$, $\max_c|h_c| \le \|\mathbf q\|\|\mathbf k\|$ and
+$\sum_c|h_c| \le \|\mathbf q\|\|\mathbf k\|$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The modulus is multiplicative and $|\bar z| = |z|$. Each $|q_{(c)}| \le \|\mathbf q\|$ because $\|\mathbf q\|^2 =
+\sum_c|q_{(c)}|^2$, and likewise for $\mathbf k$, which gives the second inequality. The Cauchy-Schwarz inequality in
+$\mathbb R^{d_k/2}$ gives $\sum_c|q_{(c)}||k_{(c)}| \le (\sum_c|q_{(c)}|^2)^{1/2}(\sum_c|k_{(c)}|^2)^{1/2} =
+\|\mathbf q\|\|\mathbf k\|$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads a query and a key of one head of SmolLM2-135M, forms the $h_c$ and checks the three relations.
+:::
+::::
+:::
+
+The third exercise asks for the closed form of $\Theta_2$ used in the statement. It is a geometric sum.
+
+::: {#exr-lng-theta2-closed}
+#### A closed form
+
+Prove $\Theta_2 = (1 - b^{-2})/(1 - b^{-4/d_k})$ and evaluate it for $d_k = 64$, $b = 10^4$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\theta_c^2 = b^{-4c/d_k} = q^c$ with $q = b^{-4/d_k} < 1$, and $\sum_{c=0}^{d_k/2-1}q^c = (1 - q^{d_k/2})/(1 - q)$, with
+$q^{d_k/2} = b^{-2}$. For $d_k = 64$, $b = 10^4$: $q = 10^{-1/4} \approx 0.5623$ and $\Theta_2 \approx 1/0.4377 \approx 2.285$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: reads the rotary frequencies of a tiny configuration with $d_k = 64$ and sums their squares.
+:::
+::::
+:::
+
+The fourth exercise proves the integral comparison of the proof. It is the step that replaces the one Chen et al. got
+wrong.
+
+::: {#exr-lng-theta2-integral}
+#### The integral comparison
+
+Prove $\Theta_2 \le 1 + d_k/(4\ln b)$, and show that the ratio of the two sides tends to $1$ as $d_k \to \infty$ for fixed
+$b$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The function $f(x) = b^{-4x/d_k}$ is decreasing, so $f(c) \le \int_{c-1}^{c}f$ for $c \ge 1$, and
+$\Theta_2 = f(0) + \sum_{c=1}^{d_k/2-1}f(c) \le 1 + \int_0^\infty f = 1 + \frac{d_k}{4\ln b}$. For the limit, write
+$x = 4\ln b/d_k \to 0$: $\Theta_2 = (1 - b^{-2})/(1 - e^{-x})$ and $1 - e^{-x} = x(1 + O(x))$, so
+$\Theta_2 = (1 - b^{-2})\frac{d_k}{4\ln b}(1 + O(1/d_k))$, while the right side is $\frac{d_k}{4\ln b}(1 + O(1/d_k))$. The
+ratio tends to $1 - b^{-2}$, which is $1$ up to $10^{-8}$ for $b = 10^4$; the bound is asymptotically tight up to that
+factor.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: computes $\Theta_2$ for tiny rotary configurations of growing head dimension and its ratio to the
+integral bound.
+:::
+::::
+:::
+
+Chen et al.'s proof uses an inequality between an exponential and its tangent. The fifth exercise shows which way it goes
+and what that implies.
+
+::: {#exr-lng-chen-inequality}
+#### The tangent inequality
+
+Show that $b^x \ge 1 + x\ln b$ for all real $x$ and $b > 1$, and deduce that $1/(1 - b^{-4/d_k}) \ge d_k/(4\ln b)$. Explain
+why this means that the step of Chen et al.'s proof that bounds $1/(1 - b^{-4/d_k})$ above by $d_k/(4\ln b)$ is invalid.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$g(x) = b^x = e^{x\ln b}$ is convex, so it lies above its tangent at $0$, $1 + x\ln b$. With $x = -4/d_k$:
+$b^{-4/d_k} \ge 1 - 4\ln b/d_k$, so $0 < 1 - b^{-4/d_k} \le 4\ln b/d_k$ and $1/(1 - b^{-4/d_k}) \ge d_k/(4\ln b)$, with
+strict inequality since a strictly convex function lies strictly above its tangent away from the point of contact. The
+inequality "$b^x \le 1 + x\ln b$ for $x < 0$" used in Chen et al.'s Eq. 14 is therefore false, and with it the claimed upper
+bound; @exm-lng-chen-counterexample shows that the conclusion fails too.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: evaluates both sides of the inequality for the rotary configuration of a tiny model with
+$d_k = 128$ and $b = 10^4$.
+:::
+::::
+:::
+
+The interpolation error has a sharper form with a single intermediate point. The sixth exercise proves it with Rolle's
+theorem, which gives the theorem's first inequality in one line.
+
+::: {#exr-lng-rolle}
+#### The interpolation error by Rolle's theorem
+
+For a twice differentiable real function $a$ and $s_1 < s < s_2$, show that there is $\xi \in (s_1, s_2)$ with
+$a(s) - a_{\text{lin}}(s) = -\frac12a''(\xi)(s - s_1)(s_2 - s)$, and deduce part 1 of the theorem.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Fix $s$ and choose $K$ with $a(s) - a_{\text{lin}}(s) = K(s - s_1)(s - s_2)$, possible since $(s - s_1)(s - s_2) \ne 0$. The
+function $g(x) = a(x) - a_{\text{lin}}(x) - K(x - s_1)(x - s_2)$ vanishes at $s_1$, $s$ and $s_2$. By Rolle's theorem $g'$
+vanishes at a point of $(s_1, s)$ and at a point of $(s, s_2)$, and again $g''$ vanishes at some $\xi$ between them. Since
+$a_{\text{lin}}$ is affine, $g''(\xi) = a''(\xi) - 2K = 0$, so $K = a''(\xi)/2$ and
+$a(s) - a_{\text{lin}}(s) = -\frac12a''(\xi)(s - s_1)(s_2 - s)$. With $|a''| \le M$ this is part 1.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads a query and a key of one head of SmolLM2-135M, forms its score function, and finds the point
+$\xi$ for one interval numerically.
+:::
+::::
+:::
+
+The theorem holds for any spacing of the trained points. The seventh exercise makes the dependence on the spacing explicit,
+which shows why interpolating on a fine grid is safe.
+
+::: {#exr-lng-spacing}
+#### Spacing of the grid
+
+If the trained points are $\delta$ apart ($s_2 - s_1 = \delta$), show that the largest interpolation error the theorem
+allows is $\Theta_2\max_c|h_c|\delta^2/8$. By what factor does it change when the spacing is halved?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(s - s_1)(s_2 - s)$ is maximal at the midpoint, with value $\delta^2/4$, so the bound is
+$\frac{\Theta_2}{2}\max_c|h_c|\frac{\delta^2}{4}$. It is quadratic in $\delta$: halving the spacing divides it by $4$.
+For integer distances, $\delta = 1$ and the bound is $\Theta_2\max_c|h_c|/8$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: forms the score function of one query-key pair of SmolLM2-135M and measures the largest
+interpolation error on grids of spacing $1$ and $1/2$.
+:::
+::::
+:::
+
+The eighth exercise asks for the summation by parts of part 2 on a small case. Writing it out for three pairs makes the
+index shift visible.
+
+::: {#exr-lng-abel-small}
+#### Summation by parts for three pairs
+
+For $N = 3$ pairs, write $\sum_{c=0}^{2}h_ce^{is\theta_c}$ as $-\sum_{c=0}^{2}(h_{c+1} - h_c)S_{c+1}(s)$ with $h_3 = 0$, by
+expanding both sides.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Write $E_c = e^{is\theta_c}$, so $S_1 = E_0$, $S_2 = E_0 + E_1$, $S_3 = E_0 + E_1 + E_2$. The right side is
+$-(h_1 - h_0)E_0 - (h_2 - h_1)(E_0 + E_1) - (0 - h_2)(E_0 + E_1 + E_2)$. The coefficient of $E_0$ is
+$h_0 - h_1 + h_1 - h_2 + h_2 = h_0$, that of $E_1$ is $h_1 - h_2 + h_2 = h_1$, that of $E_2$ is $h_2$: the left side.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a tiny rotary head with three pairs and evaluates both sides of the identity at a few
+distances.
+:::
+::::
+:::
+
+The extrapolation bound of part 2 can be worse than the obvious one. The ninth exercise compares them and gives a fairer
+version of the comparison of bounds.
+
+::: {#exr-lng-trivial-bound}
+#### The trivial bound
+
+Show that $|a(s)| \le \sum_c|h_c| \le \frac{d_k}{2}\max_c|h_c|$ for every $s$, with equality at $s = 0$ when all $h_c$ are
+equal and positive. Show that part 2's bound $2\max_c|h_c|\Gamma(s)$ is weaker whenever $\Gamma(s) > d_k/4$, and compare
+the trivial bound with the interpolation bound for $d_k = 128$, $b = 10^4$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$|a(s)| \le |\sum_c h_ce^{is\theta_c}| \le \sum_c|h_c|$ by the triangle inequality, and there are $d_k/2$ terms. If
+$h_c = h > 0$ for all $c$, $a(0) = \frac{d_k}{2}h$. The bound $2\max_c|h_c|\Gamma(s)$ exceeds $\frac{d_k}{2}\max_c|h_c|$ exactly
+when $\Gamma(s) > d_k/4$, which @exm-lng-gamma-min shows for every $s \le 4095$ in the LLaMA setting. The trivial bound,
+$64\max_c|h_c|$, is attained, so the worst extrapolated score really is $64\max_c|h_c|$, against an interpolation error of at
+most $0.50\max_c|h_c|$: a ratio of $128$. The conclusion of Chen et al. stands, with a factor of about $128$ between attained
+worst cases rather than $600$ between bounds.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the queries and keys of SmolLM2-135M on a text, forms the $h_c$ of many pairs, and compares
+the largest score over distances with the trivial bound.
+:::
+::::
+:::
+
+The last exercise redoes the comparison for SmolLM2-135M, with all three bounds. It combines @exm-lng-smollm-bounds with
+@exr-lng-trivial-bound.
+
+::: {#exr-lng-smollm-comparison}
+#### Three bounds for SmolLM2-135M
+
+For $d_k = 64$ and $b = 10^5$, compute the interpolation bound at a midpoint, the trivial bound, and part 2's bound using
+the smallest value $\Gamma(s)/d_k \approx 0.68$ over $1 \le s \le 16383$. Give the two ratios to the interpolation bound and
+say which comparison is meaningful.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The interpolation bound is $\Theta_2/8 \approx 1.949/8 \approx 0.244$ times $\max_c|h_c|$. The trivial bound is
+$32\max_c|h_c|$, a ratio of about $131$. Part 2 gives at least $2 \times 0.68 \times 64 \approx 87$ times $\max_c|h_c|$, a
+ratio of about $358$; it is weaker than the trivial bound, since $\Gamma(s) \ge 0.68 \times 64 \approx 44 > d_k/4 = 16$. The meaningful comparison is with the trivial bound, which is attained: a worst-case
+extrapolated score is about $130$ times the worst-case interpolation error.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #34: reads queries and keys of SmolLM2-135M, forms the score function of many pairs, and measures
+the largest interpolation error with a RoPE scaling factor of $2$ and the largest score beyond the original context.
+:::
+::::
+:::
+::::
+
+## The cost of a long context and how it is used
+
+Even when the positions are handled, a long context costs compute and memory. In one causal attention layer of width $d$, the scores of
+$n$ queries against their keys and the weighted sums of the values take $2n(n+1)d$ floating-point operations
+(@thm-att-attention-cost), and the key-value cache of generation stores, for each of the $D$ layers, a key and a value of
+dimension $d_k$ for each of the $h_{\text{kv}}$ key-value heads and each of the $n$ tokens: $2Dh_{\text{kv}}d_kn$ numbers per
+sequence (@prp-att-kv-cache-size). The first grows quadratically with the context and the second linearly;
+@sec-attention-variants studies the variants that reduce them, fewer key-value heads and sliding windows. For SmolLM2-135M, with $D = 30$,
+$h_{\text{kv}} = 3$, $d_k = 64$ and $2$ bytes per number, the cache at $8192$ tokens is $2 \times 30 \times 3 \times 64 \times
+8192 \times 2 \approx 189$ MB per sequence, and four times as much at $32768$ tokens. Sanseviero et al. list the other
+routes: windowed attention with attention sinks, fused kernels such as Flash Attention that make the memory of attention
+linear, Ring Attention and Infini-Attention for arbitrarily long contexts, and architectures without quadratic attention, such as the state-space models of the
+next section [@sansevieroHandsOnGenerativeAI2025, Ch. 10, "Long Contexts"]; Kamath et al. add position-skipping training, rescaled rotary
+embeddings that reach more than two million tokens, and compressive memories [@kamathLargeLanguageModels2024, Sec. 10.2.2].
+
+A model that accepts a long context does not necessarily use all of it. Liu et al. place the document that answers a
+question at different positions among $20$ retrieved documents, about $4000$ tokens, and find a U-shaped accuracy curve:
+models use information best at the beginning or at the end of their input and worst in the middle; with the answer in the
+middle, one model does worse than with no documents at all [@liuLostMiddleHow2023, Sec. 1, Fig. 1]. They also find that
+models with extended context windows are not necessarily better at using their input context. Long-context evaluation
+therefore measures retrieval by position, as with the passkey test of Chen et al. [@chenExtendingContextWindow2023,
+Sec. 3.3] or the "needle in a haystack" test [@sansevieroHandsOnGenerativeAI2025, Ch. 10, "Long Contexts"], not only the
+perplexity at length. The window property of @prp-lng-alibi-window and the slow rotary pairs of @prp-lng-unseen-positions
+are two mechanisms by which the far past can be under-used; the retrieval-and-memory chapter compares long contexts with
+retrieval.

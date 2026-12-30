@@ -116,6 +116,11 @@ See proposal.md for why. The relevant current state:
   its chapters or this repository. The chapter's report and the coverage record list the blocking issues; the chapter
   resumes once the owner releases the feature and the pin is bumped. The other chapters' sections that are not
   blocked can go on meanwhile.
+- **Theory first (owner, 2026-11-30).** The owner reads a chapter's theory before implementing the issues its code
+  needs. So a chapter may be written with its prose, statements, proofs, examples and exercises complete while each
+  blocked Python tab holds a `::: {.code-pending}` note: "Pending scikit-ai #N: <what the code will compute>". When
+  the issues are released, the notes are replaced by code and recorded outputs; the chapter is added to `_raised.txt`
+  only then.
 - **Feature gaps.** Gaps found while planning were filed on 2026-11-27, and the owner implements them:
   - #9 pinned revisions and offline runs;
   - #10 local LoRA and QLoRA fine-tuning;
@@ -224,7 +229,11 @@ then how it is trained, then how it runs, then how it is adapted, then what is b
 | 10 | agents | The tool-calling loop (ReAct); function calling and structured outputs; planning and reflection; memory; multi-agent patterns; tool protocols (MCP); evaluating agents |
 | 11 | vision-language-models | ViT; contrastive image-text pretraining (CLIP); connecting encoders to LLMs (LLaVA-style); multimodal tokenization |
 | 12 | diffusion-and-flow-models | DDPM; score matching and the SDE view; DDIM; classifier-free guidance; latent diffusion; flow matching; diffusion transformers |
-| 13 | evaluation-and-safety | Benchmarks and contamination; LLM-as-judge; calibration; red-teaming and jailbreaks; basic interpretability; the limits of evaluation |
+| 13 | evaluation | Benchmarks and contamination; LLM-as-judge; calibration; the limits of evaluation |
+| 14 | safety-and-interpretability | Red-teaming and jailbreaks; bias, toxicity and privacy; probing, the logit lens and circuits; sparse autoencoders |
+
+Approved by the owner on 2026-11-30 from the coverage record: the thirteen chapters above with chapter 13 split in two
+(evaluation, then safety-and-interpretability), fourteen chapters in all.
 
 **D8. Pilot.**
 - Chapter 1, modern-architectures, is written first as the pilot, in the same way as the earlier tutorials' pilots.

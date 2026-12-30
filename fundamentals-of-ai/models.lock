@@ -1,0 +1,11 @@
+# Models downloaded for the code blocks of Fundamentals of AI (design D5). One line per model:
+# repo id | revision (commit hash) | licence | size of the files fetched
+# Fetch them while online with: .venv-ai/bin/python fundamentals-of-ai/prefetch_models.py
+# The checker then runs offline (HF_HUB_OFFLINE=1). Weights are never committed (.gitignore).
+openai-community/gpt2 | 607a30d783dfa663caf39e06633721c8d4cfcd7e | mit | 554 MB
+HuggingFaceTB/SmolLM2-135M | 93efa2f097d58c2a74874c7e644dbc9b0cee75a2 | apache-2.0 | 272 MB
+HuggingFaceTB/SmolLM2-135M-Instruct | 12fd25f77366fa6b3b4b768ec3050bf629380bac | apache-2.0 | 273 MB
+sentence-transformers/all-MiniLM-L6-v2 | 1110a243fdf4706b3f48f1d95db1a4f5529b4d41 | apache-2.0 | 92 MB
+openai/clip-vit-base-patch32 | 3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268 | mit (upstream openai/CLIP; the model card names none) | 609 MB (PyTorch .bin, no safetensors)
+google/ddpm-cifar10-32 | 267b167dc01f0e4e61923ea244e8b988f84deb80 | apache-2.0 | 143 MB
+HuggingFaceTB/SmolVLM-256M-Instruct | d039ab0d4b9311b617e8ffec1d06c8464364aeb3 | apache-2.0 | 518 MB

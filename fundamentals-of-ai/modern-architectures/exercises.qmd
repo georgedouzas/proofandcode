@@ -1,0 +1,658 @@
+---
+pagetitle: "Modern architectures: exercises"
+---
+
+# Exercises {#sec-modern-architectures-exercises}
+
+:::: {.exercises-list}
+The ten exercises below combine the results of several sections of the chapter, in increasing difficulty. The first one
+combines @sec-decoder-only-models and @sec-residual-stream-and-normalisation: it is Raschka's comparison of the
+feed-forward and attention parameters of a block, carried over to gated layers. The middle ones combine the budgets of
+@sec-attention-variants and @sec-mixture-of-experts with the positions of @sec-positional-encodings, the recurrences of
+@sec-state-space-models and the extensions of @sec-long-context, and the last one designs a model with every component of
+the chapter and proves what a single section cannot.
+
+::: {#exr-modern-architectures-int-feed-forward-share}
+#### Feed-forward against attention parameters
+
+Raschka asks for the numbers of parameters of the feed-forward and the multi-head attention modules of one block of his
+GPT model, and how they compare [@raschkaBuildLargeLanguage2025, Exercise 4.1]. His configuration has $d = 768$, $h = 12$,
+$d_{\text{ff}} = 3072$, no biases in the query, key and value projections, and biases in the output projection and in both
+feed-forward matrices.
+
+(a) Using the count behind @thm-dec-parameter-count, compute the two numbers and their ratio, and show that without biases
+the ratio is exactly $2$ whenever $d_{\text{ff}} = 4d$.
+
+(b) Replace the feed-forward layer by a SwiGLU layer without biases (@def-res-gated-feed-forward) of the width given by
+@prp-res-matched-width. Give the width, its number of parameters and its multiplications per token, and compare with
+(a).
+
+(c) SmolLM2-135M has $d = 576$ and a SwiGLU layer of width $1536$. Show that this is the matched width of
+@prp-res-matched-width, and give the number of matrix weights of one of its blocks if its attention had $h_{\text{kv}} = h$
+(as in @def-dec-decoder-only-model) and the share of the feed-forward layer in it.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+(a) As in the proof of @thm-dec-parameter-count, the attention of a block has three $d \times d$ projection matrices for
+the queries, keys and values (the $h$ heads of width $d_k = d/h$ side by side) and the $d \times d$ output projection,
+$4d^2$ entries, plus the $d$ coordinates of the output bias here. The feed-forward network has $2d\,d_{\text{ff}}$
+entries and the biases $\mathbf b_1 \in \mathbb R^{d_{\text{ff}}}$, $\mathbf b_2 \in \mathbb R^d$. So
+$$
+N_{\text{att}} = 4 \cdot 768^2 + 768 = 2\,360\,064, \qquad
+N_{\text{ff}} = 2 \cdot 768 \cdot 3072 + 3072 + 768 = 4\,722\,432,
+$$
+the numbers Raschka's code prints [@raschkaBuildLargeLanguage2025, App. C, Exercise 4.1], with ratio
+$4\,722\,432 / 2\,360\,064 = 2.0009$. Without biases the ratio is $2d\,d_{\text{ff}}/(4d^2) = d_{\text{ff}}/(2d)$, which is $2$
+exactly when $d_{\text{ff}} = 4d$. The biases change it only in the fourth decimal, because they are $O(d + d_{\text{ff}})$
+against $O(d^2)$.
+
+(b) By part 1 of @prp-res-matched-width the gated layer of width $d'_{\text{ff}}$ has as many parameters as an ungated layer
+of width $4d$ if and only if $d'_{\text{ff}} = 8d/3$, here $2048$, an integer because $3$ divides $768$. It has three
+$d \times d'_{\text{ff}}$ matrices, $3 \cdot 768 \cdot 2048 = 4\,718\,592 = 2 \cdot 768 \cdot 3072$ parameters, which is
+Raschka's $N_{\text{ff}}$ less its $3840$ biases. By part 2 of the proposition it uses the same $2d\,d_{\text{ff}} =
+4\,718\,592$ multiplications per token in its matrix-vector products, and its ratio to the $4d^2$ attention matrices is again
+exactly $2$.
+
+(c) $8 \cdot 576/3 = 1536$, so SmolLM2-135M uses exactly the matched width, which is admissible since $576 = 3 \cdot 192$.
+With $h_{\text{kv}} = h$ its attention would have $4d^2 = 1\,327\,104$ matrix weights and its gated layer $3 \cdot 576 \cdot
+1536 = 2\,654\,208 = 8d^2$; together $12 d^2 = 3\,981\,312$, as part 3 of @prp-res-matched-width states, of which the
+feed-forward layer holds two thirds. Matching the width keeps the $12Dd^2$ rule of @thm-dec-parameter-count valid for gated
+models.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #25: builds one block of Raschka's configuration and one with a SwiGLU layer of width $2048$, and
+prints the parameter counts of their attention and feed-forward modules.
+:::
+::::
+:::
+
+The second exercise prices the whole of SmolLM2-135M against the model it would be without its two economies, shared
+key-value heads and tied embeddings. It combines the count of @sec-decoder-only-models, the gain-only normalisations of
+@sec-residual-stream-and-normalisation and the cache of @sec-attention-variants, and ends with a serving budget in which
+both weights and caches must fit.
+
+::: {#exr-modern-architectures-int-smollm2-budget}
+#### What sharing and tying buy SmolLM2-135M
+
+SmolLM2-135M has $V = 49\,152$ tied, $d = 576$, $D = 30$, $h = 9$, $h_{\text{kv}} = 3$, $d_k = 64$, a SwiGLU layer of width
+$1536$, RMS normalisations with a gain only, no biases and no position embedding (@exm-dec-smollm2).
+
+(a) Count the parameters of the model with the same widths but $h_{\text{kv}} = h$ and untied embeddings, and split the
+difference with SmolLM2-135M's $134\,515\,008$ into the parts due to grouped-query attention and to tying.
+
+(b) Give the key-value cache per token and per sequence of $8192$ tokens of both models at $b_{\text{val}} = 2$ bytes
+(@prp-att-kv-cache-size).
+
+(c) Weights and caches are both stored at two bytes per value in $4$ GiB of memory. How many sequences of $8192$ tokens can
+each model serve at once?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+(a) Counting as in @thm-dec-parameter-count with gain-only normalisations ($d$ parameters each, @def-res-normalisation), no
+biases and no position table, a block of the variant has $4d^2 = 1\,327\,104$ attention weights, $3 \cdot 576 \cdot 1536 =
+2\,654\,208$ feed-forward weights and $2d = 1152$ gains, $3\,982\,464$ in all. With two embedding matrices and the final
+gain,
+$$
+N' = 2 \cdot 49\,152 \cdot 576 + 30 \cdot 3\,982\,464 + 576 = 56\,623\,104 + 119\,473\,920 + 576 = 176\,097\,600 .
+$$
+The difference $41\,582\,592$ splits into $30 \cdot 2 \cdot 576 \cdot (576 - 192) = 13\,271\,040$ for the key and value
+projections, which map to $h_{\text{kv}} d_k = 192$ dimensions instead of $576$ (@def-att-grouped-query-attention), and
+$49\,152 \cdot 576 = 28\,311\,552$ for the second embedding matrix. Tying saves twice as much as sharing in this small
+model, because $V$ is large against $Dd$.
+
+(b) By @prp-att-kv-cache-size a token takes $2Dh_{\text{kv}}d_kb_{\text{val}}$ bytes: $2 \cdot 30 \cdot 3 \cdot 64 \cdot 2 =
+23\,040$ for SmolLM2-135M and $2 \cdot 30 \cdot 9 \cdot 64 \cdot 2 = 69\,120$ for the variant, three times as much
+($h/h_{\text{kv}} = 3$). A sequence of $8192$ tokens takes $188\,743\,680$ and $566\,231\,040$ bytes.
+
+(c) The weights take $2N = 269\,030\,016$ and $2N' = 352\,195\,200$ bytes. With $M = 4 \cdot 2^{30} = 4\,294\,967\,296$
+bytes, $B$ sequences fit if $2N + B \cdot M_{\text{seq}} \le M$, so
+$$
+B = \Big\lfloor \frac{4\,294\,967\,296 - 269\,030\,016}{188\,743\,680} \Big\rfloor = \lfloor 21.33 \rfloor = 21, \qquad
+B' = \Big\lfloor \frac{4\,294\,967\,296 - 352\,195\,200}{566\,231\,040} \Big\rfloor = \lfloor 6.96 \rfloor = 6 .
+$$
+SmolLM2-135M serves $3.5$ times as many full-length sequences. At this context the cache, not the weights, fills the
+memory: $21$ caches take $3.96$ GB against $0.27$ GB of weights. Tying matters for the weights, sharing for the cache.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #23, #25: builds the variant with nine key-value heads and untied embeddings from SmolLM2-135M's
+configuration, and prints both parameter counts and cache sizes per token.
+:::
+::::
+:::
+
+The third exercise checks that the relative scores of rotary positions survive the two variants of
+@sec-attention-variants. It combines @thm-pos-rope-relative of @sec-positional-encodings with grouped-query and
+sliding-window attention, and shows that a windowed stack computes the same function of its recent tokens at every
+position.
+
+::: {#exr-modern-architectures-int-rope-gqa-window}
+#### Rotary positions with shared heads and windows
+
+Consider $D$ layers of sliding-window attention with window $w$ (@def-att-sliding-window-attention), each a grouped-query
+layer with $h$ query heads and $h_{\text{kv}}$ key-value heads, in which every head applies RoPE (@def-pos-rope); the other
+operations, residual additions included, act on each position separately, and no position vector is added to the input.
+
+(a) Show that the score of query head $i$ for query position $t$ and key position $s$ is
+$\mathbf x_t^\top\mathbf W^Q_i\mathbf R_{s-t}(\mathbf W^K_{\kappa(i)})^\top\mathbf x_s/\sqrt{d_k}$, and that rotating each of
+the $h_{\text{kv}}$ keys once per token gives the same scores as rotating a copy for every query head.
+
+(b) Show that there is a function $G$ of $D(w-1) + 1$ tokens such that, for every $t \ge D(w-1) + 1$, the output at
+position $t$ is $G(x_{t-D(w-1)}, \dots, x_t)$: the stack computes the same function of the last $D(w-1) + 1$ tokens at
+every such position.
+
+(c) Show that generation needs only the rotated keys and the values of the last $w$ positions of each layer, and evaluate
+the cache with the widths of SmolLM2-135M ($D = 30$, $h_{\text{kv}} = 3$, $d_k = 64$, $b_{\text{val}} = 2$) and $w = 1024$
+at $n = 8192$. Does the receptive field still cover the sequence?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+(a) In @def-att-grouped-query-attention the query of head $i$ at $t$ is $\mathbf q = (\mathbf W^Q_i)^\top\mathbf x_t$ and the
+key of group $\kappa(i)$ at $s$ is $\mathbf k = (\mathbf W^K_{\kappa(i)})^\top\mathbf x_s$. With RoPE the score is
+$(\mathbf R_t\mathbf q)^\top(\mathbf R_s\mathbf k)/\sqrt{d_k}$, and by @eq-pos-rope-relative this is $\mathbf q^\top\mathbf
+R_{s-t}\mathbf k/\sqrt{d_k} = \mathbf x_t^\top\mathbf W^Q_i\mathbf R_{s-t}(\mathbf W^K_{\kappa(i)})^\top\mathbf x_s/\sqrt{d_k}$.
+The rotated key $\mathbf R_s\mathbf k$ depends on $s$ and on the group, not on the query head, so the $h/h_{\text{kv}}$ query
+heads of a group can share it: each token rotates $h$ query vectors and $h_{\text{kv}}$ key vectors, $12$ instead of $18$
+in SmolLM2-135M, and the scores are those of rotated copies.
+
+(b) Write $\mathbf h_t^{(l)}$ for the output of layer $l$ at $t$; with no position vector, $\mathbf h_t^{(0)}$ is the
+embedding of $x_t$, a function $G_0(x_t)$. Suppose that $\mathbf h_t^{(l)} = G_l(x_{t-l(w-1)}, \dots, x_t)$ for all $t \ge
+l(w-1) + 1$, and let $t \ge (l+1)(w-1) + 1$. Then $t \ge w$, so $\mathcal W(t) = \{t - w + 1, \dots, t\}$ has exactly $w$
+elements, and each $s \in \mathcal W(t)$ satisfies $s \ge t - w + 1 \ge l(w-1) + 1$, so $\mathbf h_s^{(l)} = G_l(x_{s-l(w-1)},
+\dots, x_s)$. By (a), the scores of row $t$ are a fixed function of $\mathbf h_t^{(l)}$, $\mathbf h_s^{(l)}$ and the offset
+$s - t \in \{-(w-1), \dots, 0\}$, the softmax runs over the same $w$ offsets, and the values are not rotated
+(@def-pos-rope). So the attention output at $t$ is a fixed function of the ordered tuple $(\mathbf h_{t-w+1}^{(l)}, \dots,
+\mathbf h_t^{(l)})$, and after the position-wise operations $\mathbf h_t^{(l+1)}$ is a fixed function $G_{l+1}$ of
+$x_{t-(l+1)(w-1)}, \dots, x_t$. Induction gives the claim with $G = G_D$. Without RoPE, a learned table
+(@def-pos-learned-absolute) would make $\mathbf h_t^{(0)}$ depend on $t$, and the claim fails.
+
+(c) By item 1 of @prp-att-kv-cache-size, the output at $t$ depends on earlier positions only through their keys and values,
+and with the window only on those of $s \in \mathcal W(t)$. Since $\mathbf R_s\mathbf k_s$ depends on $s$ alone, it can be
+stored once, already rotated, and reused by every later query; a key leaves the window $w$ steps later and is never read
+again, so a buffer of $w$ rotated keys and values per layer and key-value head suffices. The cache is
+$2Dh_{\text{kv}}d_kb_{\text{val}}\min(n, w)$ bytes, here $23\,040 \cdot 1024 = 23\,592\,960$ bytes for every $n \ge 1024$,
+an eighth of the $188\,743\,680$ bytes of the full cache at $n = 8192$. By @thm-att-sliding-window-cost the receptive field
+of position $t$ has $\min(t, D(w-1) + 1) = \min(t, 30\,691)$ elements, so at $n = 8192$ every output can still depend on
+every earlier token.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: builds a small grouped-query model with RoPE and a sliding window from a configuration, and
+checks that its hidden states at two positions with the same last $D(w-1) + 1$ tokens agree.
+:::
+::::
+:::
+
+The fourth exercise compares a dense model and a mixture of experts with the same computation per token. It combines the
+counts of @sec-mixture-of-experts with the attention costs of @sec-attention-variants and the decoder-only model of
+@sec-decoder-only-models, and adds the tokens a capacity limit drops.
+
+::: {#exr-modern-architectures-int-dense-vs-moe}
+#### A dense model and a mixture of experts at equal active parameters
+
+Keep the attention and widths of SmolLM2-135M (@exm-moe-count-smollm2), and replace each SwiGLU layer of width $1536$ by an
+MoE layer (@def-moe-layer) with $E = 8$ SwiGLU experts of width $768$ and $k = 2$.
+
+(a) Compute the total and active parameters (@prp-moe-parameter-count) and compare with the dense model.
+
+(b) Give the forward FLOPs per token of one block at position $t$, counting the matrix products, for both models
+(@thm-att-attention-cost). Beyond which position do the attention scores cost more than the feed-forward layer? Compare the
+caches of the two models.
+
+(c) A decoding step of $32$ sequences sends $m = 32$ tokens to each MoE layer, with capacity factor $\gamma = 1.25$. Find
+the capacity, show that a routing that drops no token is possible but not guaranteed, find the smallest $\gamma$ that
+guarantees it, and bound the expected fraction of dropped assignments under uniformly random routing
+(@prp-moe-capacity).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+(a) One expert has $N_{\text{e}} = 3 \cdot 576 \cdot 768 = 1\,327\,104$ parameters, half of the dense layer. With $N_0 =
+28\,312\,128$, $A = 885\,888$ and the router $dE = 4608$, @prp-moe-parameter-count gives
+$$
+N_{\text{total}} = 28\,312\,128 + 30\,(885\,888 + 4608 + 8 \cdot 1\,327\,104) = 373\,531\,968, \qquad
+N_{\text{active}} = 28\,312\,128 + 30\,(885\,888 + 4608 + 2 \cdot 1\,327\,104) = 134\,653\,248 .
+$$
+Two experts of half width have exactly the dense layer's parameters, so the active count exceeds the dense $134\,515\,008$
+only by the routers, $30 \cdot 4608 = 138\,240$, while the total is $2.78$ times larger.
+
+(b) A matrix with $p$ entries costs $2p$ FLOPs per token in a forward product. By @thm-att-attention-cost the projections of
+a block take $2 \cdot 884\,736 = 1\,769\,472$ FLOPs per token, and the scores and weighted sums at position $t$ take $4td =
+2304\,t$, since $\sum_{t=1}^n 4td = 2n(n+1)d$ whatever $h_{\text{kv}}$. The dense feed-forward layer takes $2 \cdot
+2\,654\,208 = 5\,308\,416$, and so do the two active experts; the router adds $2 \cdot 4608 = 9216$. A dense block costs
+$7\,077\,888 + 2304\,t$ FLOPs and an MoE block $7\,087\,104 + 2304\,t$. The scores cost more than the feed-forward layer
+when $2304\,t > 5\,308\,416$, that is beyond $t = 2304$: for long contexts both models spend most of their work in attention,
+which the experts do not touch. The attention is unchanged, so by @prp-att-kv-cache-size both caches are $23\,040$ bytes per
+token; only the weights differ, $0.27$ against $0.75$ GB at two bytes per value.
+
+(c) The capacity is $\kappa = \lfloor \gamma km/E \rfloor = \lfloor 1.25 \cdot 2 \cdot 32/8 \rfloor = 10$. The $km = 64$
+assignments fit in $E\kappa = 80$ slots, so the bound $(km - E\kappa)^+ = 0$ of @prp-moe-capacity (a) forces no drop, and
+eight loads of $8$ drop nothing. But one expert may receive up to $m = 32$ tokens, and by (a) no routing drops a token only
+if $\kappa \ge m$, that is $\lfloor \gamma \cdot 8 \rfloor \ge 32$, $\gamma \ge E/k = 4$. Under uniformly random routing each
+load is $\mathrm{Bin}(32, 1/4)$, with $\mu = 8$ and $\sigma^2 = 6$, and by (b) and (c)
+$$
+\delta = \frac{E}{km}\,\mathbb E\big[(X - 10)^+\big] \le \frac{8}{64} \cdot \frac12\Big(\sqrt{6 + 4} - 2\Big) = 0.0726 .
+$$
+At most $7.3\%$ of the assignments are dropped on average; the exact binomial expectation gives $3.7\%$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #22, #25: builds the dense and the MoE configuration, prints their total and active parameters and
+FLOPs per token, and counts the dropped assignments of a routed batch of $32$ tokens at capacity factor $1.25$.
+:::
+::::
+:::
+
+The fifth exercise asks how experts change the growth of the residual stream at initialisation. It repeats the proof of
+@thm-res-pre-norm-growth from @sec-residual-stream-and-normalisation with the feed-forward write replaced by the gated sum
+of @sec-mixture-of-experts.
+
+::: {#exr-modern-architectures-int-moe-stream-growth}
+#### Residual-stream growth with experts
+
+Take the model of @thm-res-pre-norm-growth, but let the feed-forward sublayer of block $l$ be an MoE layer with $E$ experts
+$\mathbf x \mapsto \mathbf W_2^{(l,i)}\operatorname{ReLU}(\mathbf W_1^{(l,i)}\mathbf x)$, whose matrices have the laws of the
+theorem and are independent across experts, and a router $\mathbf W_{\mathrm r}^{(l)}$ independent of all expert matrices;
+top-$k$ gates are computed from the normalised input $\mathbf u_t = \mathrm N(\mathbf h_t^{(l-\frac12)})$.
+
+(a) Show that $\mathbb E\|\mathbf h_t^{(l)}\|_2^2 = \mathbb E\|\mathbf h_t^{(l-\frac12)}\|_2^2 + \frac d2\,\mathbb
+E\big[\sum_i g_i(\mathbf u_t)^2\big]$, and deduce that for $k = 1$ the bounds of @eq-res-growth-bounds are unchanged.
+
+(b) Show that for every $k$, $\big(1 + \frac{l}{2k}\big)d \le \mathbb E\|\mathbf h_t^{(l)}\|_2^2 \le \big(1 + \frac{3l}2\big)d$,
+and compute $\mathbb E\|\mathbf h_1^{(30)}\|_2^2$ for $k = 2$ and a zero router.
+
+(c) Show that the gradient of the loss of @thm-res-pre-norm-growth item 3 with respect to $\mathbf W_2^{(D,i)}$ is zero for
+$i \notin \mathcal T(\mathbf u_t)$ and has Frobenius norm at most $g_i\|\partial\ell/\partial\mathbf y_t\|_2\|\mathbf
+r_{t,i}\|_2/s(\mathbf h_t^{(D)})$ otherwise, with $\mathbf r_{t,i} = \operatorname{ReLU}(\mathbf W_1^{(D,i)}\mathbf u_t)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+(a) Let $\mathcal G$ be generated by the embeddings, the matrices of blocks $1, \dots, l - 1$, $\mathbf W_V^{(l)}$ and the
+router of block $l$. Then $\mathbf h_t^{(l-\frac12)}$, $\mathbf u_t$, the set $\mathcal T = \mathcal T(\mathbf u_t)$ and the
+gates are $\mathcal G$-measurable, and the expert matrices of block $l$ are independent of $\mathcal G$. The write is
+$\mathbf m_t = \sum_{i \in \mathcal T}g_i\mathbf W_2^{(l,i)}\mathbf r_{t,i}$ with $\mathbf r_{t,i} = \operatorname{ReLU}(\mathbf
+W_1^{(l,i)}\mathbf u_t)$ (@eq-moe-output). Expanding $\|\mathbf h_t^{(l-\frac12)} + \mathbf m_t\|_2^2$, the cross term
+$\mathbb E[\mathbf h_t^{(l-\frac12)\top}\mathbf W_2^{(l,i)}\mathbf r_{t,i}]$ vanishes by @eq-res-gaussian-facts, and so does
+$\mathbb E[g_ig_j\mathbf r_{t,i}^\top\mathbf W_2^{(l,i)\top}\mathbf W_2^{(l,j)}\mathbf r_{t,j} \mid \mathcal G]$ for $i \ne
+j$, because $\mathbf W_2^{(l,j)}$ is independent of everything else in it and has mean zero. For each $i$, given $\mathcal
+G$, $\|\mathbf u_t\|_2^2 = d$, so as in the proof of the theorem $\mathbb E[\|\mathbf r_{t,i}\|_2^2 \mid \mathcal G] =
+d_{\text{ff}}/2$ and $\mathbb E[\|\mathbf W_2^{(l,i)}\mathbf r_{t,i}\|_2^2 \mid \mathcal G] = \frac{d}{d_{\text{ff}}} \cdot
+\frac{d_{\text{ff}}}2 = \frac d2$. Hence $\mathbb E[\|\mathbf m_t\|_2^2 \mid \mathcal G] = \frac d2\sum_ig_i^2$, and taking
+expectations gives the identity. For $k = 1$, @prp-moe-top-k-gate (a) gives $g_i = p_i/S_{\mathcal T} = 1$ for the single
+selected expert, so the write adds exactly $d/2$, as the dense layer does, and the proof of @eq-res-growth-bounds goes
+through unchanged.
+
+(b) The gates are nonnegative and sum to $1$ over the $k$ indices of $\mathcal T$, so $\sum_ig_i^2 \le 1$ and, by the
+Cauchy-Schwarz inequality, $1 = (\sum_{i \in \mathcal T}g_i)^2 \le k\sum_ig_i^2$. The feed-forward write therefore adds
+between $d/(2k)$ and $d/2$, and the attention write between $0$ and $d$ as in the theorem; induction from $\mathbb
+E\|\mathbf h_t^{(0)}\|_2^2 = d$ gives the bounds. With a zero router all logits are equal, the tie rule selects $\{1,
+2\}$ and both gates are $1/2$, so each block adds $d/4$ from the experts. At $t = 1$ attention adds exactly $d$, so
+$\mathbb E\|\mathbf h_1^{(30)}\|_2^2 = (1 + 30 \cdot \frac54)d = 38.5d$, against $46d$ for the dense model
+(@exm-res-growth-thirty-blocks).
+
+(c) The matrix $\mathbf W_2^{(D,i)}$ enters $\mathbf y_t$ only through $\mathbf h_t^{(D)} = \mathbf h_t^{(D-\frac12)} +
+\sum_{j \in \mathcal T}g_j\mathbf W_2^{(D,j)}\mathbf r_{t,j}$, and neither $\mathbf h_t^{(D-\frac12)}$, nor the gates, nor
+$\mathbf r_{t,j}$ depend on it, since they are computed from $\mathbf u_t$. If $i \notin \mathcal T$ it does not enter at
+all and the gradient is zero. Otherwise, as in item 3 of @thm-res-pre-norm-growth, $\partial\ell/\partial\mathbf
+W_2^{(D,i)} = g_i\boldsymbol\delta\mathbf r_{t,i}^\top$ with $\boldsymbol\delta = \mathbf J_{\mathrm N}(\mathbf
+h_t^{(D)})^\top\partial\ell/\partial\mathbf y_t$, a rank-one matrix of Frobenius norm $g_i\|\boldsymbol\delta\|_2\|\mathbf
+r_{t,i}\|_2 \le g_i\|\partial\ell/\partial\mathbf y_t\|_2\|\mathbf r_{t,i}\|_2/s(\mathbf h_t^{(D)})$ by
+@prp-res-normalisation-invariances. Each selected expert receives the dense gradient scaled by its gate, and, by (b), a
+smaller stream makes $1/s(\mathbf h_t^{(D)})$ slightly larger: with the zero router at $t = 1$ and $D = 30$, if the
+squared norms are near their expectations, the bound is $\frac12\sqrt{46/38.5} = 0.55$ times the dense one.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: builds pre-norm models with dense and with top-$1$ and top-$2$ expert layers at initialisation,
+and prints the mean squared norms of their residual streams at every block.
+:::
+::::
+:::
+
+The sixth exercise extends the context of SmolLM2-135M fourfold and asks what that costs. It combines the slow rotary pairs
+and the interpolation of @sec-long-context, the cache of @sec-attention-variants and the constant state of
+@sec-state-space-models.
+
+::: {#exr-modern-architectures-int-long-context-cost}
+#### Four times the context: positions, cache and state
+
+SmolLM2-135M has $D = 30$, $d = 576$, $h_{\text{kv}} = 3$, $d_k = 64$, a RoPE base $b = 10^5$ and $8192$ positions; take
+$L = 8192$ as its training context and extend it to $L' = 32\,768$.
+
+(a) Without interpolation, which rotary pairs meet angles not seen in training (@prp-lng-unseen-positions)? With position
+interpolation of ratio $r = 4$ (@def-lng-position-interpolation), bound the error of the rotary score at the new distances
+by @thm-lng-interpolation-bound.
+
+(b) By what factors do the cache and the FLOPs of the attention scores of a full sequence grow? Give the cache at $L'$ for
+$b_{\text{val}} = 2$.
+
+(c) Replace every attention layer by a selective SSM layer (@def-ssm-selective-ssm) of width $576$ and $d_{\text{state}} =
+16$. Compare its state with the cache, and its multiplications per token with those of attention at position $t$
+(@thm-ssm-convolutional-view).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+(a) By item 2 of @prp-lng-unseen-positions, the pairs with angles outside the trained arc are those with
+$$
+c > c^\ast = \frac{64}{2\ln 10^5}\ln\frac{8191}{2\pi} = 2.780 \cdot 7.173 = 19.94,
+$$
+the $12$ pairs $c = 20, \dots, 31$; for $c = 20$ the trained arc ends at $8191\theta_{20} = 6.14 < 2\pi$, while pair $19$
+turns more than once. Interpolation maps the distance $s \le 32\,767$ to the real distance $s/4 \le 8191.75$. For $s/4$
+between consecutive trained distances $s_1$ and $s_2 = s_1 + 1$, item 1 of @thm-lng-interpolation-bound gives
+$|a(s/4) - a_{\text{lin}}(s/4)| \le \frac{\Theta_2}2(\max_c|h_c|)(s/4 - s_1)(s_2 - s/4)$, where the product is $0$,
+$\frac3{16}$, $\frac14$ or $\frac3{16}$ for $s \equiv 0, 1, 2, 3 \pmod 4$. With $\Theta_2 = (1 - 10^{-10})/(1 - 10^{-5/16}) =
+1.949$, the error is at most $\Theta_2/8 \cdot \max_c|h_c| = 0.244\max_c|h_c|$, against the trivial bound $\sum_c|h_c| \le
+32\max_c|h_c|$. The three largest distances, with $s/4 \in (8191, 8191.75]$, overshoot the last trained distance by less
+than one step and are not covered by this bound.
+
+(b) The cache is linear in $n$ (@prp-att-kv-cache-size) and grows by $4$, to $23\,040 \cdot 32\,768 = 754\,974\,720$ bytes per
+sequence. The score FLOPs of a full sequence, $D \cdot 2n(n+1)d$ (@thm-att-attention-cost), grow by $32\,768 \cdot
+32\,769/(8192 \cdot 8193) = 15.999$, from $2.32 \cdot 10^{12}$ to $3.71 \cdot 10^{13}$.
+
+(c) Each channel of a selective layer keeps $d_{\text{state}}$ numbers, so the $30$ layers keep $30 \cdot 576 \cdot 16 =
+276\,480$ numbers, $552\,960$ bytes, whatever $n$. The cache of $23\,040$ bytes per token reaches this at exactly $n = 24$
+tokens, and at $L'$ it is $1365$ times the state. Since $\bar{\mathbf A}_{t,c}$ is diagonal, a step costs $3d_{\text{state}} +
+1 = 49$ multiplications per channel as in item 2 of @thm-ssm-convolutional-view (the selection and discretisation add work
+that does not depend on $t$), $28\,224$ per layer and token. Attention at position $t$ takes $2td = 1152\,t$ multiplications,
+whatever $h_{\text{kv}}$, so it is dearer from $t = 25$ on, and at $t = 32\,768$ it takes $37\,748\,736$, $1337$ times more.
+The SSM has no positions to interpolate; whether it uses a long context well is a separate question.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #23, #33, #34: applies position interpolation of ratio $4$ to SmolLM2-135M, reports its cache at
+$32\,768$ tokens, and compares it with the state of a selective SSM layer stack of the same width.
+:::
+::::
+:::
+
+The seventh exercise turns the window property of ALiBi into a receptive field. It combines the slopes of
+@sec-positional-encodings, the windows of @sec-long-context and the reach of stacked windows of @sec-attention-variants.
+
+::: {#exr-modern-architectures-int-alibi-reach}
+#### Effective windows of ALiBi and their reach
+
+A causal model with $h = 8$ ALiBi heads per layer (@def-pos-alibi) and $D = 16$ layers is trained on sequences of
+$L = 1024$ tokens. Assume content scores bounded by $\kappa = 1$ and take $\varepsilon = 0.01$.
+
+(a) List the slopes and compute the windows $w(\varepsilon)$ of @prp-lng-alibi-window. Which heads are, up to
+$2\varepsilon\max\|\mathbf v_u\|$, heads that use only distances seen in training?
+
+(b) For the other heads, bound the weight on distances $s \ge L$ by item 2 of @prp-lng-alibi-window, and say whether the
+bound is informative.
+
+(c) Replace every head of the first six slopes by its windowed head of window $w_6 = w(\varepsilon)$ for slope $2^{-6}$, and
+drop the others. Give the receptive field of the resulting stack (@thm-att-sliding-window-cost), and compare it with $L$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+(a) The slopes are $\lambda_a = 2^{-8a/8} = 2^{-a}$, from $1/2$ to $1/256$. With $m = \lambda_a$,
+$w(\varepsilon) = \lceil(2 + \ln\frac{1}{0.01(1 - e^{-m})})/m\rceil$ is
+$$
+16,\ 33,\ 70,\ 151,\ 323,\ 690,\ 1468,\ 3111 \qquad (a = 1, \dots, 8);
+$$
+for instance for $m = 1/64$, $1 - e^{-m} = 0.01550$, $\ln(1/0.000155) = 8.772$ and $(2 + 8.772) \cdot 64 = 689.4$. The
+window roughly doubles with each halving of the slope, as $\ln(1/m)/m$. By the last statement of @prp-lng-alibi-window,
+the heads with $w(\varepsilon) \le L = 1024$, the first six, are up to $2\varepsilon\max\|\mathbf v_u\|$ heads that use
+only distances below $L$, at every sequence length.
+
+(b) For $m = 2^{-7}$, item 2 gives $\varepsilon_t(L) \le e^{2}e^{-8}/(1 - e^{-1/128}) = 0.319$: at most a third of the
+weight lies on unseen distances, a weak but valid bound. For $m = 2^{-8}$ it gives $e^{2}e^{-4}/(1 - e^{-1/256}) = 34.7$,
+larger than $1$, so it says nothing: the slowest head may put most of its weight on unseen distances.
+
+(c) A windowed head with window $w_6 = 690$ attends to distances $s < 690$, which is the window mask of
+@def-att-sliding-window-attention, so every layer's output at $t$ depends only on the positions $t - 689, \dots, t$. The chain argument of item 2 of @thm-att-sliding-window-cost then gives the receptive
+field $\{s : \max(1, t - 16 \cdot 689) \le s \le t\}$, of $\min(t, 11\,025)$ elements. It is more than ten times $L$,
+although no head uses a distance it has not seen: depth composes seen distances into reaches longer than any training
+sequence. The far past reaches the output only through chains of windows, which is one reason such a model can run beyond
+$L$ without meeting unseen distances (@def-lng-length-extrapolation) and still make little use of distant tokens.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #25: builds a small ALiBi model from a configuration, reads its attention weights on a long input
+and prints, for each head, the weight on distances beyond each $w(\varepsilon)$.
+:::
+::::
+:::
+
+The eighth exercise asks which properties of attention a state-space layer keeps. It combines the causal structure of
+@sec-decoder-only-models, the permutation equivariance and relative positions of @sec-positional-encodings and the
+recurrence and scan of @sec-state-space-models.
+
+::: {#exr-modern-architectures-int-ssm-causal-relative}
+#### A state-space language model is causal and needs no positions
+
+Consider the model of @def-dec-decoder-only-model without a position embedding and with each masked attention replaced by
+an SSM layer of width $d$, either time-invariant (@def-ssm-linear-state-space-model) or selective (@def-ssm-selective-ssm).
+
+(a) Show that the output distribution at position $t$ depends on $x_{\le t}$ alone and that one forward pass yields all
+$n$ next-token distributions, as in @thm-dec-causal-structure.
+
+(b) Show that a time-invariant SSM layer with $n = 2$ commutes with the swap of the two positions only if $\kappa_1 = 0$, in
+contrast with @prp-pos-permutation-equivariance, and that delaying the input by $\tau$ zeros delays the output by $\tau$,
+for time-invariant and selective layers alike.
+
+(c) For $n = 8192$, compare the number of applications of $\bullet$ in the parallel scan of @thm-ssm-associative-scan with
+the sequential recurrence, and the operations of a selective layer with $d = 576$, $d_{\text{state}} = 16$ with the score
+FLOPs of one attention layer of the same width.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+(a) In a time-invariant channel, $y_t = \sum_{s \le t}\kappa_{t-s}u_s + \mathbf Du_t$ by item 1 of
+@thm-ssm-convolutional-view. In a selective channel, $\boldsymbol\Delta_t$, $\mathbf B_t$ and $\mathbf C_t$ are computed
+from $\mathbf u_t$ alone (@eq-ssm-selection), so by induction $\mathbf h_{t,c}$ is a function of $\mathbf u_1, \dots, \mathbf
+u_t$, and so is $y_{t,c}$. Either layer is therefore $A_{\text{c}}$-local in the sense of the proof of
+@thm-dec-causal-structure, and, since it uses no positions, its first $t$ outputs on $\mathbf u_{1:n}$ equal its outputs on
+$\mathbf u_{1:t}$. The proof of Parts 1 and 2 of @thm-dec-causal-structure uses of the attention only these two facts; the
+normalisations, the feed-forward layers and the residual additions act on each position. So the logits $\mathbf z_t$ on
+$x_{1:n}$ equal those on $x_{1:t}$, and Part 3, which uses only Part 2, gives the factorisation and the one-pass objective.
+
+(b) With $n = 2$ and one channel, $y_1 = (\kappa_0 + \mathbf D)u_1$ and $y_2 = \kappa_1u_1 + (\kappa_0 + \mathbf D)u_2$. On the
+swapped input $(u_2, u_1)$ the outputs are $((\kappa_0 + \mathbf D)u_2,\ \kappa_1u_2 + (\kappa_0 + \mathbf D)u_1)$, and the
+swapped output is $(\kappa_1u_1 + (\kappa_0 + \mathbf D)u_2,\ (\kappa_0 + \mathbf D)u_1)$. They agree for all inputs if and
+only if $\kappa_1 = 0$. An unmasked attention layer commutes with every permutation, so it needs positions to see order; a
+time-invariant SSM sees order through $\kappa_{t-s}$, which, like the RoPE score of @thm-pos-rope-relative, depends on the
+offset only. Indeed, if $u'_s = u_{s-\tau}$ for $s > \tau$ and $u'_s = 0$ for $s \le \tau$, then for $t > \tau$
+$$
+y'_t = \sum_{s=\tau+1}^{t}\kappa_{t-s}u_{s-\tau} + \mathbf Du_{t-\tau} = \sum_{s'=1}^{t-\tau}\kappa_{t-\tau-s'}u_{s'} + \mathbf
+Du_{t-\tau} = y_{t-\tau},
+$$
+and $y'_t = 0$ for $t \le \tau$. In a selective layer a zero input gives $\mathbf B_t = \mathbf W_B\mathbf 0 = \mathbf 0$ and
+$y_{t,c} = \mathbf C_t\mathbf h_{t,c}$, so the state stays $\mathbf 0$ through the $\tau$ zeros; from then on the
+recurrence sees the inputs $\mathbf u_1, \mathbf u_2, \dots$ with the same selections, and $\mathbf y'_t = \mathbf
+y_{t-\tau}$.
+
+(c) With $R = \lceil\log_2 8192\rceil = 13$ rounds, item 3 of @thm-ssm-associative-scan gives $nR - 2^R + 1 = 106\,496 - 8192 +
+1 = 98\,305$ applications, against $n - 1 = 8191$ in sequence: $12$ times the work, done in $13$ parallel rounds instead of
+$8191$ dependent steps. By item 4 each application costs $3d_{\text{state}} = 48$ operations, so the scan of one layer
+takes $576 \cdot 98\,305 \cdot 48 = 2\,717\,936\,640$ operations, while the scores and weighted sums of one attention layer
+take $2n(n+1)d = 77\,318\,848\,512$ FLOPs (@thm-att-attention-cost), $28$ times more.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21, #33: runs a selective SSM layer on a sequence, on its prefixes and on the sequence delayed by zeros,
+and prints the largest differences between the corresponding outputs.
+:::
+::::
+:::
+
+The ninth exercise mixes layers with different masks. It combines the composition of masks in the proof of
+@thm-dec-causal-structure (@sec-decoder-only-models) with the receptive field and costs of sliding windows
+(@sec-attention-variants), at a context reached by the extension of @sec-long-context.
+
+::: {#exr-modern-architectures-int-hybrid-masks}
+#### Local and global layers
+
+Let $A_w = \{(i, j) : i - w + 1 \le j \le i\}$ be the window mask on $n$ positions and $A_{\text{c}}$ the causal mask
+(@def-dec-masked-attention). A stack of $D$ layers uses mask $A^{(l)}$ in layer $l$.
+
+(a) Prove that $A_w^l(i) = \{\max(1, i - l(w-1)), \dots, i\}$, with the composition of @thm-dec-causal-structure, and deduce
+the receptive field of @thm-att-sliding-window-cost.
+
+(b) Prove that if every $A^{(l)}$ is reflexive and contained in $A_{\text{c}}$, and at least one equals $A_{\text{c}}$, then
+the logits $\mathbf z_i$ may depend on every $x_j$, $j \le i$, and on no other token, and the model is prefix-invariant.
+What happens at $n = 32\,768$ with the widths of SmolLM2-135M if all $30$ layers use $w = 1024$?
+
+(c) With those widths, $n = 32\,768$ and $w = 1024$, let $6$ of the $30$ layers be global. Give the cache and the score
+entries as fractions of those of $30$ global layers.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+(a) The composition is $(A \circ B)(i) = \bigcup_{j \in A(i)}B(j)$, with $A^{l+1} = A \circ A^l$. For $l = 1$ the claim is the
+definition. If it holds for $l$, then
+$$
+A_w^{l+1}(i) = \bigcup_{j=\max(1, i-w+1)}^{i}\{\max(1, j - l(w-1)), \dots, j\} = \{\max(1, i - w + 1 - l(w-1)), \dots, i\},
+$$
+because the intervals for consecutive $j$ overlap and the smallest left end is the one for the smallest $j$. This is $\{\max(1,
+i - (l+1)(w-1)), \dots, i\}$. By Part 1 of @thm-dec-causal-structure, applied with $A = A_w$ (reflexive), $\mathbf z_i$ is a
+function of the tokens in $A_w^D(i)$: the receptive field $\mathcal R_D(t)$ of @thm-att-sliding-window-cost, with $\min(t,
+D(w-1) + 1)$ elements.
+
+(b) The proof of Part 1 of @thm-dec-causal-structure gives, with a mask per layer, that the stack is $(A^{(D)} \circ \dots
+\circ A^{(1)})$-local. Composition is monotone in both arguments, so the composite is contained in $A_{\text{c}} \circ \dots
+\circ A_{\text{c}} = A_{\text{c}}$, by transitivity. For reflexive $B$, $(A \circ B)(i) \supseteq A(i)$, since $j \in B(j)$,
+and $(B \circ A)(i) \supseteq A(i)$, since $i \in B(i)$; so composing $A_{\text{c}}$ with reflexive masks on either side
+keeps it, and the composite contains $A_{\text{c}}$. Hence it equals $A_{\text{c}}$. For prefix invariance, the proof of
+Part 2 needs only that, for $i \le t$, the row set $A^{(l)}(i)$ is the same on $n$ and on $t$ positions and lies in $[t]$;
+this holds for $A_w$ and $A_{\text{c}}$, both defined by $i$ and $j$ alone. If all $30$ layers use $w = 1024$, then
+$A_w^{30}(t) = \{\max(1, t - 30\,690), \dots, t\}$, so at $t = 32\,768$ the tokens $1, \dots, 2077$ cannot influence the
+prediction: the model is still prefix-invariant, but its dependency set is not $A_{\text{c}}$. One global layer anywhere
+restores it.
+
+(c) The cache of a layer is $2h_{\text{kv}}d_kb_{\text{val}} = 768$ bytes per stored token, for $n$ tokens in a global layer
+and $\min(n, w)$ in a window layer (@prp-att-kv-cache-size, @exr-modern-architectures-int-rope-gqa-window). So
+$768\,(6 \cdot 32\,768 + 24 \cdot 1024) = 169\,869\,312$ bytes against $768 \cdot 30 \cdot 32\,768 = 754\,974\,720$, the
+fraction $(6 + 24/32)/30 = 0.225$. Per head, a global layer keeps $n(n+1)/2 = 536\,887\,296$ entries and a window layer
+$E(n, w) = nw - w(w-1)/2 = 33\,030\,656$ (@thm-att-sliding-window-cost), so the score entries, and their FLOPs, are the
+fraction $(6 \cdot 536\,887\,296 + 24 \cdot 33\,030\,656)/(30 \cdot 536\,887\,296) = 0.249$ of the global stack: a quarter
+of the cost, with the full causal dependency of (b).
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #23, #25: builds the hybrid configuration with six global and twenty-four sliding-window layers,
+and prints its cache and attention FLOPs at $32\,768$ tokens next to those of the all-global model.
+:::
+::::
+:::
+
+The last exercise spans the chapter. It designs a model that uses a component of every section, from the decoder-only
+model of @sec-decoder-only-models to the extension of @sec-long-context, computes its budget, and proves that a capacity
+limit on its experts can break the causal structure that every other component preserves.
+
+::: {#exr-modern-architectures-int-hybrid-design}
+#### A long-context hybrid with experts
+
+A decoder-only model (@sec-decoder-only-models) has $V = 49\,152$ tied, $d = 768$, $D = 24$ pre-norm blocks with
+gain-only RMS normalisation (@sec-residual-stream-and-normalisation) and no biases. Blocks $4, 8, \dots, 24$ mix tokens with
+causal grouped-query attention, $h = 12$, $h_{\text{kv}} = 4$, $d_k = 64$ (@sec-attention-variants), with RoPE of base
+$b = 10^5$ (@sec-positional-encodings); the other $18$ blocks with selective SSM layers, $d_{\text{state}} = 16$
+(@sec-state-space-models). Every feed-forward sublayer is an MoE layer with $E = 8$ SwiGLU experts of width $1024$ and
+$k = 2$ (@sec-mixture-of-experts). It is trained at $L = 4096$ and extended to $L' = 16\,384$ by position interpolation
+(@sec-long-context).
+
+(a) Compute the total and active parameters, and the weights, cache and state in bytes at $L'$ with two bytes per value.
+
+(b) Without interpolation, how many rotary pairs meet unseen angles at $L'$? With it, bound the interpolation error.
+
+(c) Prove that if no assignment is dropped the model is prefix-invariant, and find the capacity factors that guarantee
+this. Then show by an example that with capacity $\kappa < m$ and experts that keep the tokens with the largest gates, the
+output at position $1$ can depend on the token at position $2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+(a) Outside the blocks, $N_0 = Vd + d = 37\,749\,504$ (tied embedding and final gain). An attention mixer has $2d^2 +
+2d\,h_{\text{kv}}d_k = 1\,179\,648 + 393\,216 = 1\,572\,864$ weights (@def-att-grouped-query-attention). A selective mixer
+has, by @def-ssm-selective-ssm, $\mathbf W_\Delta$ ($d^2$), $\mathbf W_B$ and $\mathbf W_C$ ($2d_{\text{state}}d$), the
+diagonals of the $\mathbf A_c$ ($d\,d_{\text{state}}$), the $\mathbf D_c$ and the $p_c$ ($2d$):
+$589\,824 + 24\,576 + 12\,288 + 1536 = 628\,224$. Each block has $2d = 1536$ gains and a router of $dE = 6144$, and an expert
+has $N_{\text{e}} = 3 \cdot 768 \cdot 1024 = 2\,359\,296$. By @prp-moe-parameter-count, with $A$ depending on the block,
+$$
+\begin{aligned}
+N_{\text{total}} &= 37\,749\,504 + 6 \cdot 1\,572\,864 + 18 \cdot 628\,224 + 24\,(1536 + 6144 + 8 \cdot 2\,359\,296) = 511\,663\,872,\\
+N_{\text{active}} &= 37\,749\,504 + 6 \cdot 1\,572\,864 + 18 \cdot 628\,224 + 24\,(1536 + 6144 + 2 \cdot 2\,359\,296) = 171\,925\,248,
+\end{aligned}
+$$
+a ratio of $0.336 \ge k/E = 0.25$. Two experts of width $1024$ have the parameters of one SwiGLU layer of the matched width
+$8d/3 = 2048$ (@prp-res-matched-width), so each token computes like a dense model of $172$ million parameters. The weights
+take $1\,023\,327\,744$ bytes. Only the six attention blocks cache: $2 \cdot 6 \cdot 4 \cdot 64 \cdot 2 = 6144$ bytes per
+token (@prp-att-kv-cache-size), $100\,663\,296$ bytes at $L'$. The SSM blocks keep $18 \cdot 768 \cdot 16 = 221\,184$
+numbers, $442\,368$ bytes, at every length (@thm-ssm-convolutional-view). Twenty-four multi-head attention blocks would
+cache $2 \cdot 24 \cdot 12 \cdot 64 \cdot 2 \cdot 16\,384 = 1\,207\,959\,552$ bytes, twelve times more.
+
+(b) By item 2 of @prp-lng-unseen-positions with $L = 4096$, the slow pairs are those with $c > \frac{64}{2\ln 10^5}\ln\frac{4095}
+{2\pi} = 18.01$: the $13$ pairs $c = 19, \dots, 31$ meet angles outside their trained arcs at distances between $4096$ and $16\,383$
+(pair $c$ at the distances $4096 \le s < \min(16\,384, 2\pi/\theta_c)$, for instance $s < 5847$ for $c = 19$). Interpolation with $r = 4$ maps every distance to $s/4 \le 4095.75$, and as in
+@exr-modern-architectures-int-long-context-cost, item 1 of @thm-lng-interpolation-bound bounds the error at the new
+distances below $4095$ by $\Theta_2/8 \cdot \max_c|h_c| = 0.244\max_c|h_c|$, since $d_k$ and $b$ are the same; the three
+distances with $s/4 \in (4095, 4095.75]$ overshoot by less than one step.
+
+(c) Without drops, each MoE layer computes $\mathrm{MoE}(\mathbf x_t)$ from $\mathbf x_t$ alone (@eq-moe-output): it acts on
+each position, like the normalisations. The attention mixers use $A_{\text{c}}$ and are $A_{\text{c}}$-local; the selective
+mixers are $A_{\text{c}}$-local and agree with their own runs on prefixes
+(@exr-modern-architectures-int-ssm-causal-relative); RoPE changes the scores but not the mask; interpolation only rescales
+the angles. The proof of Part 2 of @thm-dec-causal-structure then goes through block by block: the rows $i \le t$ of every
+block's output agree on $x_{1:n}$ and on $x_{1:t}$, and Part 3 gives the factorisation. By @prp-moe-capacity (a), no
+routing of $m$ tokens drops an assignment if and only if $\kappa = \lfloor \gamma km/E \rfloor \ge m$, that is $\lfloor
+\gamma m/4 \rfloor \ge m$, which holds for every $m$ if and only if $\gamma \ge E/k = 4$.
+
+For the example, take one sequence of $m = 2$ tokens in the first block and $\gamma = 2$, so $\kappa = \lfloor 2 \cdot 2
+\cdot 2/8 \rfloor = 1 < m$. The MoE input $\mathbf u_1$ at position $1$ depends on $x_1$ alone; that at position $2$ depends
+on $x_1, x_2$. Choose the router so that $\mathbf u_1$ has top-$2$ set $\{1, 2\}$ with gates $(0.6, 0.4)$, the input
+$\mathbf u_2$ produced by a token $x_2$ has top-$2$ set $\{2, 3\}$ with gates $(0.7, 0.3)$, and the input $\mathbf u_2'$
+produced by another token $x_2'$ has top-$2$ set $\{3, 4\}$; such a router exists when the three vectors are linearly
+independent, since any logits on them are then attained by some $\mathbf W_{\mathrm r}$. With $x_2$, expert $2$ receives two
+tokens, keeps the one with gate $0.7$ and drops position $1$, whose output is $0.6\,\mathrm{FFN}_1(\mathbf u_1)$; with
+$x_2'$ nothing is dropped and the output is $0.6\,\mathrm{FFN}_1(\mathbf u_1) + 0.4\,\mathrm{FFN}_2(\mathbf u_1)$. When
+$\mathrm{FFN}_2(\mathbf u_1) \ne \mathbf 0$ the residual stream at position $1$, and hence in general $\mathbf z_1$,
+depends on the token at position $2$. Part 1 of @thm-dec-causal-structure fails for this model, and so does the claim that
+one pass yields the distributions of the prefixes. Capacity couples the tokens of a batch, which is why routing with drops
+is a training device and generation routes without them.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #23, #25, #33, #34: builds the hybrid configuration with experts, prints its total and active
+parameters, cache and state at $16\,384$ tokens, and compares the outputs at position $1$ for two different second tokens
+with and without a capacity limit.
+:::
+::::
+:::
+::::

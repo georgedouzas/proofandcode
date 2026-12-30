@@ -1,0 +1,9 @@
+---
+pagetitle: "Quantization and compression"
+---
+
+# Quantization and compression {#sec-quantization-and-compression}
+
+This chapter is in preparation.
+
+<!-- Planned: number formats, quantization and its error, post-training methods, quantization-aware training, pruning and distillation. Sections, sources and blocking scikit-ai issues: openspec/coverage/fundamentals-of-ai.md -->

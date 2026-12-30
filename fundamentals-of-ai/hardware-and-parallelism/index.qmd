@@ -1,0 +1,9 @@
+---
+pagetitle: "Hardware and parallelism"
+---
+
+# Hardware and parallelism {#sec-hardware-and-parallelism}
+
+This chapter is in preparation.
+
+<!-- Planned: the memory hierarchy and the roofline model, FLOP and memory accounting, FlashAttention, and data, tensor, pipeline and sequence parallelism. Sections, sources and blocking scikit-ai issues: openspec/coverage/fundamentals-of-ai.md -->

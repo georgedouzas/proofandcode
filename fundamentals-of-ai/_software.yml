@@ -1,0 +1,14 @@
+# Software profile of Fundamentals of AI (read by _filters/check_content.py; see its docstring for the keys).
+# Every run block uses scikit-ai (openspec fundamentals-of-ai-tutorial, D4a); _run.sh runs .venv-ai offline.
+tab: Python
+first_tabs: [Proof, Solution]
+language: Python
+fence: "{.python .run}"
+output_fence: "{.text .run-output}"
+runner:
+  kind: python
+  command: fundamentals-of-ai/_run.sh
+  timeout: 300
+  requires: .venv-ai/bin/python
+figure_kinds: [py, d2]
+illustrative: "{.code .illustrative}"

@@ -516,6 +516,55 @@ website:
                 - fundamentals-of-machine-learning/reinforcement-learning/rl-offline.qmd
                 - fundamentals-of-machine-learning/reinforcement-learning/rl-imitation-llm.qmd
                 - fundamentals-of-machine-learning/reinforcement-learning/exercises.qmd
+    - id: fundamentals-of-ai
+      title: "Fundamentals of AI"
+      style: docked
+      contents:
+        - text: "All tutorials"
+          href: index.qmd
+        - section: "Fundamentals of AI"
+          href: fundamentals-of-ai/index.qmd
+          contents:
+            - fundamentals-of-ai/notation/index.qmd
+            - section: "Modern architectures"
+              href: fundamentals-of-ai/modern-architectures/index.qmd
+              contents:
+                - fundamentals-of-ai/modern-architectures/decoder-only-models.qmd
+                - fundamentals-of-ai/modern-architectures/residual-stream-and-normalisation.qmd
+                - fundamentals-of-ai/modern-architectures/positional-encodings.qmd
+                - fundamentals-of-ai/modern-architectures/attention-variants.qmd
+                - fundamentals-of-ai/modern-architectures/mixture-of-experts.qmd
+                - fundamentals-of-ai/modern-architectures/state-space-models.qmd
+                - fundamentals-of-ai/modern-architectures/long-context.qmd
+                - fundamentals-of-ai/modern-architectures/exercises.qmd
+                - fundamentals-of-ai/modern-architectures/modern-architectures-references.qmd
+            - text: 'Pretraining and scaling <span class="sidebar-badge">planned</span>'
+              href: fundamentals-of-ai/pretraining-and-scaling/index.qmd
+            - text: 'Hardware and parallelism <span class="sidebar-badge">planned</span>'
+              href: fundamentals-of-ai/hardware-and-parallelism/index.qmd
+            - text: 'Inference and decoding <span class="sidebar-badge">planned</span>'
+              href: fundamentals-of-ai/inference-and-decoding/index.qmd
+            - text: 'Quantization and compression <span class="sidebar-badge">planned</span>'
+              href: fundamentals-of-ai/quantization-and-compression/index.qmd
+            - text: 'Fine-tuning <span class="sidebar-badge">planned</span>'
+              href: fundamentals-of-ai/fine-tuning/index.qmd
+            - text: 'Post-training and alignment <span class="sidebar-badge">planned</span>'
+              href: fundamentals-of-ai/post-training-and-alignment/index.qmd
+            - text: 'Reasoning and test-time compute <span class="sidebar-badge">planned</span>'
+              href: fundamentals-of-ai/reasoning-and-test-time-compute/index.qmd
+            - text: 'Retrieval and memory <span class="sidebar-badge">planned</span>'
+              href: fundamentals-of-ai/retrieval-and-memory/index.qmd
+            - text: 'Agents <span class="sidebar-badge">planned</span>'
+              href: fundamentals-of-ai/agents/index.qmd
+            - text: 'Vision-language models <span class="sidebar-badge">planned</span>'
+              href: fundamentals-of-ai/vision-language-models/index.qmd
+            - text: 'Diffusion and flow models <span class="sidebar-badge">planned</span>'
+              href: fundamentals-of-ai/diffusion-and-flow-models/index.qmd
+            - text: 'Evaluation <span class="sidebar-badge">planned</span>'
+              href: fundamentals-of-ai/evaluation/index.qmd
+            - text: 'Safety and interpretability <span class="sidebar-badge">planned</span>'
+              href: fundamentals-of-ai/safety-and-interpretability/index.qmd
+            - fundamentals-of-ai/glossary/index.qmd
     - id: complexity-science
       title: "Complexity Science"
       style: docked

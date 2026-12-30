@@ -1,0 +1,2440 @@
+---
+pagetitle: "State-space models"
+---
+
+# State-space models {#sec-state-space-models}
+
+Attention compares every position with every earlier one, so a decoder that generates token $t$ reads all $t - 1$
+earlier keys and values. Kamath and coauthors list state-space models (SSMs) among the "post-attention architectures"
+that aim at the same quality with a cost linear in the sequence length: S4 reformulated an old object of control theory
+for long sequences, and Mamba made it depend on the input [@kamathLargeLanguageModels2024, Sec. 10.2.6]. The object is a
+linear recurrence $\mathbf h_t = \bar{\mathbf A}\mathbf h_{t-1} + \bar{\mathbf B} u_t$ with a state of fixed size, like the
+recurrent networks of Fundamentals of Machine Learning (@def-sup-recurrent-network) but without the nonlinearity inside
+the recurrence. Linearity is what makes an SSM trainable in parallel: the recurrence can be unrolled into a convolution
+when its coefficients are constant, and into an associative scan when they are not.
+
+This section starts from the continuous-time linear model $\mathbf h' = \mathbf A\mathbf h + \mathbf B u$, turns it into a
+recurrence by two discretisation rules (zero-order hold and the bilinear method), proves that a time-invariant recurrence
+is a causal convolution and compares its cost with that of attention, and then defines the selective SSM of Mamba, whose
+step size and input and output matrices depend on the token. The last theorem shows that the recurrence of a selective
+SSM is a prefix scan of an associative operation, which is how it is computed in $\lceil\log_2 n\rceil$ parallel
+rounds. Murphy's chapter on state-space models gives the probabilistic setting: a hidden state that evolves by a
+transition function and emits observations [@murphy2023probabilistic, Sec. 29.1, eqs. (29.1)-(29.2)]. The models
+here are its linear, noise-free special case, used as a layer of a deep network rather than as a model of data.
+
+The notation follows the tutorial's table: $n$ is the sequence length and $d$ the model width. Three symbols are particular
+to this section. The state of an SSM is $\mathbf h_t$, as for recurrent networks, written without the layer superscript of
+the residual-stream vector $\mathbf h_t^{(l)}$. Its dimension is $d_{\text{state}}$, and the convolution kernel is
+$\boldsymbol\kappa$, to keep $\mathbf K$ for keys. The feedthrough matrix $\mathbf D$ of a state-space model is bold; the
+plain $D$ remains the number of layers.
+
+For more on this topic, see @guEfficientlyModelingLong2021 [Secs. 2-3], @guMambaLinearTimeSequence2023 [Secs. 2-3],
+@murphy2023probabilistic [Secs. 29.1, 29.6, 29.13] and @kamathLargeLanguageModels2024 [Sec. 10.2.6].
+
+## Linear state-space models
+
+A linear state-space model reads an input signal through a state vector that evolves by a linear differential equation,
+and reads the output linearly off the state. S4 uses it "as a black-box representation in a deep sequence model, where
+$\mathbf A$, $\mathbf B$, $\mathbf C$, $\mathbf D$ are parameters learned by gradient descent"
+[@guEfficientlyModelingLong2021, Sec. 2.1, eq. (1)]. A network sees tokens, not functions of time, so the definition
+also fixes how the continuous model becomes a recurrence on a sequence: a discretisation rule with a step $\Delta$, the
+term Mamba uses for the pair of formulas that produce the discrete matrices [@guMambaLinearTimeSequence2023, Sec. 2,
+eqs. (1)-(2)].
+
+:::: {.statement-box}
+::: {#def-ssm-linear-state-space-model}
+#### Linear state-space model
+
+Let $d_{\text{state}}, m, p \geq 1$. A **linear time-invariant state-space model** with state dimension $d_{\text{state}}$,
+$m$ inputs and $p$ outputs is a quadruple of matrices $\mathbf A \in \mathbb R^{d_{\text{state}} \times d_{\text{state}}}$,
+$\mathbf B \in \mathbb R^{d_{\text{state}} \times m}$, $\mathbf C \in \mathbb R^{p \times d_{\text{state}}}$ and
+$\mathbf D \in \mathbb R^{p \times m}$. It maps an input signal $\mathbf u : [0, \infty) \to \mathbb R^m$ to the output
+signal $\mathbf y$ given by
+$$
+\mathbf h'(t) = \mathbf A\mathbf h(t) + \mathbf B\mathbf u(t), \qquad \mathbf y(t) = \mathbf C\mathbf h(t) + \mathbf D\mathbf u(t),
+\qquad \mathbf h(0) = \mathbf 0,
+$$ {#eq-ssm-continuous}
+where $\mathbf h(t) \in \mathbb R^{d_{\text{state}}}$ is the **state**.
+
+A **discretisation rule** assigns to a step size $\Delta > 0$ and the pair $(\mathbf A, \mathbf B)$ a pair of matrices
+$(\bar{\mathbf A}, \bar{\mathbf B})$ of the same shapes. The resulting **discrete state-space model** maps an input sequence
+$\mathbf u_1, \dots, \mathbf u_n \in \mathbb R^m$ to the outputs $\mathbf y_1, \dots, \mathbf y_n \in \mathbb R^p$ given by
+$$
+\mathbf h_0 = \mathbf 0, \qquad \mathbf h_t = \bar{\mathbf A}\mathbf h_{t-1} + \bar{\mathbf B}\mathbf u_t, \qquad
+\mathbf y_t = \mathbf C\mathbf h_t + \mathbf D\mathbf u_t \qquad (t = 1, \dots, n).
+$$ {#eq-ssm-discrete}
+An **SSM layer** of width $d$ applies $d$ independent single-input, single-output discrete models ($m = p = 1$), one to
+each coordinate (channel) of its input sequence, with their own parameters $(\Delta, \mathbf A, \mathbf B, \mathbf C, \mathbf D)$.
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The smallest model has a one-dimensional state, and with $\mathbf A = -1$ the differential equation forgets its past at
+an exponential rate. Solving it shows what the state of an SSM stores: a weighted average of the inputs seen so far.
+
+::: {#exm-ssm-leaky-integrator}
+#### The leaky integrator
+
+Take $d_{\text{state}} = m = p = 1$, $\mathbf A = -1$, $\mathbf B = \mathbf C = 1$, $\mathbf D = 0$. Since
+$(e^{t} h(t))' = e^{t}(h' + h) = e^{t}u(t)$ and $h(0) = 0$,
+$$
+y(t) = h(t) = \int_0^t e^{-(t - \tau)} u(\tau)\, d\tau,
+$$
+an average of the past input in which the input of $\tau$ time units ago has weight $e^{-\tau}$. Mamba calls this model a
+leaky integrator [@guMambaLinearTimeSequence2023, App. C].
+:::
+
+With $\mathbf A = 0$ nothing is forgotten. The model is then the running integral of its input, and every discretisation
+rule worth the name turns it into a running sum.
+
+::: {#exm-ssm-pure-integrator}
+#### The pure integrator
+
+With $\mathbf A = 0$, $\mathbf B = \mathbf C = 1$, $\mathbf D = 0$, the state is $h(t) = \int_0^t u(\tau)\,d\tau$. The
+rule $\bar{\mathbf A} = 1$, $\bar{\mathbf B} = \Delta$ gives $h_t = h_{t-1} + \Delta u_t$, so $y_t = \Delta(u_1 + \dots + u_t)$:
+the cumulative sum, a Riemann sum of the integral when $u_t = u(t\Delta)$.
+:::
+
+A two-dimensional state can oscillate. The rotation part of $\mathbf A$ sets a frequency and its diagonal a decay, so
+the model responds to an impulse with a damped wave.
+
+::: {#exm-ssm-damped-oscillator}
+#### A damped oscillator
+
+Let $\alpha > 0$, $\omega > 0$ and
+$$
+\mathbf A = \begin{pmatrix} -\alpha & -\omega \\ \omega & -\alpha \end{pmatrix} = -\alpha\mathbf I + \omega\mathbf J, \qquad
+\mathbf J = \begin{pmatrix} 0 & -1 \\ 1 & 0 \end{pmatrix}.
+$$
+Since $-\alpha\mathbf I$ and $\omega\mathbf J$ commute, $e^{t\mathbf A} = e^{-\alpha t} e^{\omega t\mathbf J}$, and
+$e^{\omega t \mathbf J}$ is the rotation by the angle $\omega t$ (its series has the even and odd terms of $\cos$ and
+$\sin$, because $\mathbf J^2 = -\mathbf I$). With $\mathbf B = (1, 0)^\top$, $\mathbf C = (1, 0)$, the response to a unit
+impulse at time $0$ is $\mathbf C e^{t\mathbf A}\mathbf B = e^{-\alpha t}\cos(\omega t)$. The eigenvalues of $\mathbf A$
+are $-\alpha \pm i\omega$.
+:::
+
+Murphy's linear dynamical system is a discrete SSM with Gaussian noise added to both equations. Removing the noise gives
+exactly the recurrence of the definition, which places SSM layers inside the family of models his chapter studies.
+
+::: {#exm-ssm-murphy-lds}
+#### The noise-free linear dynamical system
+
+Murphy writes a linear dynamical system as $\mathbf z_t = \mathbf F_t\mathbf z_{t-1} + \mathbf B_t\mathbf u_t + \mathbf q_t$,
+$\mathbf y_t = \mathbf H_t\mathbf z_t + \mathbf D_t\mathbf u_t + \mathbf r_t$ with Gaussian noises $\mathbf q_t$, $\mathbf r_t$
+[@murphy2023probabilistic, Sec. 29.6.2, eqs. (29.75)-(29.76)]. With time-independent parameters and zero noise, this is
+@eq-ssm-discrete with $\mathbf z_t = \mathbf h_t$, $\mathbf F = \bar{\mathbf A}$, $\mathbf H = \mathbf C$. Murphy's task
+is to infer the state from the outputs; an SSM layer computes the outputs from the inputs and never infers anything.
+:::
+
+S4 does not take $\mathbf A$ at random. Its matrix comes from the HiPPO theory of online function approximation, and
+writing it out for three states shows its structure: lower triangular, with negative diagonal.
+
+::: {#exm-ssm-hippo}
+#### The HiPPO matrix with three states
+
+S4's HiPPO matrix has, for $0 \leq j, k < d_{\text{state}}$, the entries $A_{jk} = -\sqrt{(2j+1)(2k+1)}$ if $j > k$,
+$-(j+1)$ if $j = k$, and $0$ if $j < k$ [@guEfficientlyModelingLong2021, Sec. 2.2, eq. (2)]. For
+$d_{\text{state}} = 3$,
+$$
+\mathbf A = \begin{pmatrix} -1 & 0 & 0 \\ -\sqrt 3 & -2 & 0 \\ -\sqrt 5 & -\sqrt{15} & -3 \end{pmatrix},
+$$
+whose eigenvalues are its diagonal entries $-1, -2, -3$. S4 reports that replacing a random $\mathbf A$ by this matrix
+took sequential MNIST accuracy from $60\%$ to $98\%$ (ibid.).
+:::
+
+Mamba keeps only the diagonal of the HiPPO matrix. A diagonal $\mathbf A$ decouples the state into $d_{\text{state}}$
+scalar leaky integrators with different rates, which the next example lists.
+
+::: {#exm-ssm-s4d-real}
+#### The S4D-Real initialisation
+
+Mamba's real-valued initialisation sets the $j$-th diagonal entry of $\mathbf A$ to $-(j+1)$, $j = 0, \dots,
+d_{\text{state}} - 1$ [@guMambaLinearTimeSequence2023, Sec. 3.6]. With $d_{\text{state}} = 16$, the value Mamba uses in
+its benchmarks [@guMambaLinearTimeSequence2023, Sec. 4.5], the state holds sixteen leaky integrators with time constants
+$1, 1/2, \dots, 1/16$: each coordinate averages the input over its own time scale.
+:::
+
+A diagonal model of width $d$ has few parameters. Counting them against the position-wise linear map that mixes the
+channels, as S4 does after each SSM [@guEfficientlyModelingLong2021, Sec. 3.4], shows where the parameters of an SSM
+network sit.
+
+::: {#exm-ssm-layer-parameters}
+#### Parameters of a diagonal SSM layer
+
+Each channel has a diagonal $\mathbf A$ ($d_{\text{state}}$ numbers), $\mathbf B$ and $\mathbf C$ ($d_{\text{state}}$
+each), a scalar $\mathbf D$ and a step $\Delta$: $3d_{\text{state}} + 2$ numbers. A layer of width $d = 768$ with
+$d_{\text{state}} = 16$ has $768 \times 50 = 38\,400$ of them, against $768^2 = 589\,824$ for one $d \times d$ mixing
+matrix. The SSM is cheap in parameters; its strength is the way it uses them along the sequence.
+:::
+
+A change of basis of the state does not change what the model computes. S4 states this as its Lemma 3.1 and uses it to
+look for a basis in which $\mathbf A$ is simple.
+
+::: {#exm-ssm-conjugation}
+#### Conjugation by an invertible matrix
+
+For an invertible $\mathbf T$, put $\mathbf h = \mathbf T\tilde{\mathbf h}$ in @eq-ssm-continuous: $\tilde{\mathbf h}' =
+\mathbf T^{-1}\mathbf A\mathbf T\tilde{\mathbf h} + \mathbf T^{-1}\mathbf B\mathbf u$ and $\mathbf y = \mathbf C\mathbf
+T\tilde{\mathbf h} + \mathbf D\mathbf u$. So $(\mathbf T^{-1}\mathbf A\mathbf T, \mathbf T^{-1}\mathbf B, \mathbf C\mathbf T,
+\mathbf D)$ maps every input to the same output as $(\mathbf A, \mathbf B, \mathbf C, \mathbf D)$
+[@guEfficientlyModelingLong2021, Sec. 3.1, Lemma 3.1]. S4 also shows why this is delicate: the matrix that diagonalises
+the HiPPO matrix has entries of size about $2^{4d_{\text{state}}/3}$ (ibid., Lemma 3.2), useless in floating point.
+:::
+
+The matrix $\mathbf D$ plays no part in the recurrence. S4 drops it from its exposition because $\mathbf D u$ "can be
+viewed as a skip connection" [@guEfficientlyModelingLong2021, Sec. 2.1], and the next example says why.
+
+::: {#exm-ssm-feedthrough}
+#### The feedthrough as a skip connection
+
+In @eq-ssm-discrete, $\mathbf y_t = \mathbf C\mathbf h_t + \mathbf D\mathbf u_t$, and $\mathbf h_t$ does not depend on
+$\mathbf D$. The term $\mathbf D\mathbf u_t$ passes the current input straight to the output with a learned per-channel
+scale, the same role as the residual connection around a transformer block. The theorems below may therefore take
+$\mathbf D = \mathbf 0$ without loss.
+:::
+
+On a finite sequence, a single-channel discrete model is a linear map from $\mathbb R^n$ to $\mathbb R^n$. Writing its
+matrix for $n = 3$ combines the recurrence, the output map and the feedthrough, and announces the convolutional view of
+the next theorems.
+
+::: {#exm-ssm-matrix-form}
+#### The model as a lower-triangular matrix
+
+With $m = p = 1$ and $h_0 = 0$: $\mathbf h_1 = \bar{\mathbf B}u_1$, $\mathbf h_2 = \bar{\mathbf A}\bar{\mathbf B}u_1 +
+\bar{\mathbf B}u_2$, $\mathbf h_3 = \bar{\mathbf A}^2\bar{\mathbf B}u_1 + \bar{\mathbf A}\bar{\mathbf B}u_2 + \bar{\mathbf B}u_3$, so
+$$
+\begin{pmatrix} y_1 \\ y_2 \\ y_3 \end{pmatrix} =
+\begin{pmatrix}
+\mathbf C\bar{\mathbf B} + \mathbf D & 0 & 0 \\
+\mathbf C\bar{\mathbf A}\bar{\mathbf B} & \mathbf C\bar{\mathbf B} + \mathbf D & 0 \\
+\mathbf C\bar{\mathbf A}^2\bar{\mathbf B} & \mathbf C\bar{\mathbf A}\bar{\mathbf B} & \mathbf C\bar{\mathbf B} + \mathbf D
+\end{pmatrix}
+\begin{pmatrix} u_1 \\ u_2 \\ u_3 \end{pmatrix}.
+$$
+The matrix is lower triangular, so $y_t$ depends only on $u_1, \dots, u_t$ (the model is causal), and constant along each
+diagonal (a Toeplitz matrix), which is the mark of a convolution.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise solves the scalar model for a constant input. It shows the state settling at a level fixed by
+$\mathbf A$ and $\mathbf B$, which is the continuous counterpart of a moving average.
+
+::: {#exr-ssm-constant-input}
+#### Constant input
+
+For $d_{\text{state}} = 1$, $\mathbf A = -a$ with $a > 0$, $\mathbf B = \mathbf C = 1$, $\mathbf D = 0$ and $u(t) = 1$,
+compute $y(t)$ and its limit as $t \to \infty$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(e^{at}h)' = e^{at}(h' + ah) = e^{at}$, so $e^{at}h(t) = (e^{at} - 1)/a$ and $y(t) = h(t) = (1 - e^{-at})/a$. The limit is
+$1/a$, the stationary point of $h' = -ah + 1$; it is reached up to $e^{-1}$ after the time constant $1/a$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: builds a one-channel SSM layer with $\mathbf A = -2$, $\mathbf B = \mathbf C = 1$ and a small step,
+feeds it a constant sequence of ones and prints the outputs approaching $1/2$.
+:::
+::::
+:::
+
+The solution of the general model is a convolution of the input with a matrix exponential. The second exercise proves
+this formula, which the discretisation theorem below uses.
+
+::: {#exr-ssm-variation-of-constants}
+#### The solution formula
+
+Prove that for a continuous input $\mathbf u$, the unique solution of @eq-ssm-continuous is
+$\mathbf h(t) = \int_0^t e^{(t-\tau)\mathbf A}\mathbf B\mathbf u(\tau)\,d\tau$, and more generally that
+$\mathbf h(t) = e^{(t - t_0)\mathbf A}\mathbf h(t_0) + \int_{t_0}^t e^{(t-\tau)\mathbf A}\mathbf B\mathbf u(\tau)\,d\tau$ for
+$t \geq t_0 \geq 0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The series $e^{s\mathbf A} = \sum_{k \geq 0} s^k\mathbf A^k/k!$ converges absolutely and can be differentiated term by
+term, so $\frac{d}{ds}e^{s\mathbf A} = \mathbf A e^{s\mathbf A} = e^{s\mathbf A}\mathbf A$; also $e^{s\mathbf A}e^{-s\mathbf A}
+= \mathbf I$ because the two series commute. Let $\mathbf h$ be any solution. Then
+$$
+\frac{d}{dt}\left(e^{-t\mathbf A}\mathbf h(t)\right) = e^{-t\mathbf A}\left(\mathbf h'(t) - \mathbf A\mathbf h(t)\right)
+= e^{-t\mathbf A}\mathbf B\mathbf u(t).
+$$
+Integrating from $t_0$ to $t$ gives $e^{-t\mathbf A}\mathbf h(t) - e^{-t_0\mathbf A}\mathbf h(t_0) = \int_{t_0}^t
+e^{-\tau\mathbf A}\mathbf B\mathbf u(\tau)\,d\tau$; multiplying by $e^{t\mathbf A}$ gives the formula, so the solution is
+unique. Conversely, the right-hand side is differentiable with derivative $\mathbf A\mathbf h(t) + \mathbf B\mathbf u(t)$
+(product rule and the fundamental theorem of calculus), so it is a solution. With $t_0 = 0$ and $\mathbf h(0) = \mathbf
+0$ the first formula follows.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check on the damped oscillator of @exm-ssm-damped-oscillator: integrates the layer's continuous
+model for a step input and compares the state with the integral formula at a few times.
+:::
+::::
+:::
+
+The third exercise counts parameters when $\mathbf A$ is dense instead of diagonal. The ratio explains why S4 and Mamba
+work with structured matrices.
+
+::: {#exr-ssm-dense-vs-diagonal}
+#### Dense against diagonal
+
+Count the parameters $(\mathbf A, \mathbf B, \mathbf C, \mathbf D)$ of a layer of width $d = 768$ with
+$d_{\text{state}} = 64$ when each channel's $\mathbf A$ is a dense matrix, and when it is diagonal.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Dense: $d_{\text{state}}^2 + 2d_{\text{state}} + 1 = 4096 + 128 + 1 = 4225$ per channel, $768 \times 4225 = 3\,244\,800$
+in all. Diagonal: $3d_{\text{state}} + 1 = 193$ per channel, $768 \times 193 = 148\,224$. The dense layer has about
+$22$ times more parameters, and each step of its recurrence costs $d_{\text{state}}^2$ instead of $d_{\text{state}}$
+multiplications per channel.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33, #22: builds the two SSM layers from configurations and prints the parameter counts reported by
+the architecture summary.
+:::
+::::
+:::
+
+Conjugation of the continuous model was the subject of an example. The fourth exercise proves the same invariance for
+the discrete model, with any discretisation rule.
+
+::: {#exr-ssm-discrete-conjugation}
+#### Conjugation of a discrete model
+
+Let $\mathbf T$ be invertible. Prove that the discrete models $(\bar{\mathbf A}, \bar{\mathbf B}, \mathbf C, \mathbf D)$ and
+$(\mathbf T^{-1}\bar{\mathbf A}\mathbf T, \mathbf T^{-1}\bar{\mathbf B}, \mathbf C\mathbf T, \mathbf D)$ produce the same
+outputs from every input sequence.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $\tilde{\mathbf h}_t$ be the states of the second model. We show $\mathbf h_t = \mathbf T\tilde{\mathbf h}_t$ by
+induction. It holds for $t = 0$ since both are $\mathbf 0$. If it holds for $t - 1$, then
+$\mathbf T\tilde{\mathbf h}_t = \mathbf T(\mathbf T^{-1}\bar{\mathbf A}\mathbf T\tilde{\mathbf h}_{t-1} + \mathbf T^{-1}\bar{\mathbf B}
+\mathbf u_t) = \bar{\mathbf A}\mathbf h_{t-1} + \bar{\mathbf B}\mathbf u_t = \mathbf h_t$. Then $\mathbf C\mathbf T\tilde{\mathbf h}_t
++ \mathbf D\mathbf u_t = \mathbf C\mathbf h_t + \mathbf D\mathbf u_t = \mathbf y_t$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check on a random three-state model: sets a layer's discrete matrices to a model and to its
+conjugate by a random invertible matrix and prints the largest difference of their outputs on a random sequence.
+:::
+::::
+:::
+
+The HiPPO matrix of @exm-ssm-hippo was written for three states. The fifth exercise finds its eigenvalues for every
+state dimension, which shows that the S4 model is stable whatever its size.
+
+::: {#exr-ssm-hippo-eigenvalues}
+#### Eigenvalues of the HiPPO matrix
+
+Prove that the HiPPO matrix with $d_{\text{state}}$ states has the eigenvalues $-1, -2, \dots, -d_{\text{state}}$, and
+that the solution of $\mathbf h' = \mathbf A\mathbf h$ tends to $\mathbf 0$ for every initial state.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The matrix is lower triangular, so $\det(\lambda\mathbf I - \mathbf A) = \prod_j (\lambda + j + 1)$, and the eigenvalues
+are $-(j+1)$, $j = 0, \dots, d_{\text{state}} - 1$. They are distinct, so $\mathbf A = \mathbf V\boldsymbol\Lambda
+\mathbf V^{-1}$ with $\boldsymbol\Lambda$ diagonal, and $e^{t\mathbf A} = \mathbf V e^{t\boldsymbol\Lambda}\mathbf V^{-1}$
+(the series of $e^{t\mathbf A}$ is conjugate to that of $e^{t\boldsymbol\Lambda}$ term by term). Each entry of
+$e^{t\boldsymbol\Lambda}$ is $e^{-(j+1)t} \to 0$, so $\mathbf h(t) = e^{t\mathbf A}\mathbf h(0) \to \mathbf 0$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check for $d_{\text{state}} = 8$: initialises an S4-style layer with the HiPPO matrix and prints
+the eigenvalues of its $\mathbf A$.
+:::
+::::
+:::
+
+A stable discrete model fed a constant input settles to a fixed state. The sixth exercise computes it, the discrete
+counterpart of the first exercise.
+
+::: {#exr-ssm-discrete-steady-state}
+#### Discrete steady state
+
+Let every eigenvalue of $\bar{\mathbf A}$ have modulus less than $1$, and let $\mathbf u_t = \mathbf u$ for all $t$.
+Prove that $\mathbf I - \bar{\mathbf A}$ is invertible and that $\mathbf h_t \to (\mathbf I - \bar{\mathbf A})^{-1}\bar{\mathbf B}
+\mathbf u$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$1$ is not an eigenvalue of $\bar{\mathbf A}$, so $\mathbf I - \bar{\mathbf A}$ is invertible. Unrolling, $\mathbf h_t =
+\sum_{k=0}^{t-1}\bar{\mathbf A}^k\bar{\mathbf B}\mathbf u$. Since the spectral radius $\rho$ of $\bar{\mathbf A}$ is less than
+$1$, Gelfand's formula $\rho = \lim_k \lVert\bar{\mathbf A}^k\rVert^{1/k}$ gives $\lVert\bar{\mathbf A}^k\rVert \leq r^k$
+for some $r < 1$ and all large $k$, so the series $\mathbf S = \sum_{k \geq 0}\bar{\mathbf A}^k$ converges. From
+$(\mathbf I - \bar{\mathbf A})\sum_{k=0}^{t-1}\bar{\mathbf A}^k = \mathbf I - \bar{\mathbf A}^t \to \mathbf I$ we get
+$(\mathbf I - \bar{\mathbf A})\mathbf S = \mathbf I$, so $\mathbf S = (\mathbf I - \bar{\mathbf A})^{-1}$ and $\mathbf h_t
+\to (\mathbf I - \bar{\mathbf A})^{-1}\bar{\mathbf B}\mathbf u$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check on a one-channel layer with $\bar{\mathbf A} = 0.9$, $\bar{\mathbf B} = 0.1$: runs it on
+$200$ ones and prints the last state next to $(1 - 0.9)^{-1} \times 0.1 = 1$.
+:::
+::::
+:::
+
+Diagonal $\mathbf A$ with complex entries appear in S4 and Mamba. The seventh exercise shows how a real model with a
+rotation block becomes a complex diagonal one, and why its output stays real.
+
+::: {#exr-ssm-complex-diagonal}
+#### Real outputs from a complex diagonal model
+
+Let $\mathbf A = \begin{pmatrix} a & -b \\ b & a\end{pmatrix}$ with $b \neq 0$. Find an invertible complex $\mathbf T$ with
+$\mathbf T^{-1}\mathbf A\mathbf T = \operatorname{diag}(a + ib, a - ib)$, and show that for real $\mathbf B$, $\mathbf C$
+the conjugated model $(\mathbf T^{-1}\mathbf A\mathbf T, \mathbf T^{-1}\mathbf B, \mathbf C\mathbf T)$ has
+$\mathbf T^{-1}\mathbf B = (\beta, \bar\beta)^\top$ and $\mathbf C\mathbf T = (\gamma, \bar\gamma)$, so that its output
+$2\operatorname{Re}(\gamma h_1)$ is real.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mathbf A(1, -i)^\top = (a + ib, b - ia)^\top = (a + ib)(1, -i)^\top$ and, conjugating, $\mathbf A(1, i)^\top = (a - ib)
+(1, i)^\top$. So $\mathbf T = \begin{pmatrix} 1 & 1 \\ -i & i \end{pmatrix}$ works, with $\mathbf T^{-1} = \tfrac12
+\begin{pmatrix} 1 & i \\ 1 & -i\end{pmatrix}$. For real $\mathbf B = (B_1, B_2)^\top$, $\mathbf T^{-1}\mathbf B = \tfrac12(B_1
++ iB_2, B_1 - iB_2)^\top = (\beta, \bar\beta)^\top$; for real $\mathbf C = (C_1, C_2)$, $\mathbf C\mathbf T = (C_1 - iC_2, C_1
++ iC_2) = (\gamma, \bar\gamma)$. The two state coordinates solve conjugate equations with conjugate inputs, so $h_2 =
+\bar h_1$ for real $u$ (by uniqueness, @exr-ssm-variation-of-constants), and $y = \gamma h_1 + \bar\gamma\bar h_1 =
+2\operatorname{Re}(\gamma h_1)$. Half of the complex state is redundant, which is why such models store only one of each
+conjugate pair.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check with $a = -0.5$, $b = 2\pi$: runs a real two-state layer and its complex diagonal form on the
+same sequence and prints the largest imaginary part and the largest difference of the outputs.
+:::
+::::
+:::
+
+The state of a whole network decides how much memory generation needs. The eighth exercise computes it for a layer of
+realistic size with the expansion and state size of Mamba.
+
+::: {#exr-ssm-state-size}
+#### Size of the recurrent state
+
+A Mamba block expands the width $d$ by a factor $2$ before its SSM [@guMambaLinearTimeSequence2023, Sec. 3.4], and its
+SSM has $d_{\text{state}} = 16$. For $d = 768$ and $24$ blocks, two per layer of a $12$-layer transformer of the same
+size (ibid., Sec. 3.4 and Table 12), compute the number of state entries per sequence and its size in bytes at two bytes
+per number.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The SSM has $2 \times 768 = 1536$ channels with $16$ state entries each: $24\,576$ per block, and $24 \times 24\,576 =
+589\,824$ for the network, $1\,179\,648$ bytes (about $1.2$ MB). The number does not depend on how many tokens the sequence
+has.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33, #22: builds a 24-block SSM model of width $768$ with $d_{\text{state}} = 16$ from a configuration
+and prints the recurrent-state bytes per sequence from its architecture summary.
+:::
+::::
+:::
+
+The response of the continuous model to a short pulse tends to $\mathbf C e^{t\mathbf A}\mathbf B$. The ninth exercise
+proves it, which identifies this function as the impulse response that the convolution kernel will sample.
+
+::: {#exr-ssm-impulse-response}
+#### Impulse response
+
+Let $u_\varepsilon = \varepsilon^{-1}\mathbb 1_{[0, \varepsilon]}$ and $m = p = 1$, $\mathbf D = 0$. Prove that for every
+$t > 0$, the output $y_\varepsilon(t)$ tends to $\mathbf C e^{t\mathbf A}\mathbf B$ as $\varepsilon \to 0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For $\varepsilon < t$, @exr-ssm-variation-of-constants gives $y_\varepsilon(t) = \varepsilon^{-1}\int_0^\varepsilon
+\mathbf C e^{(t-\tau)\mathbf A}\mathbf B\,d\tau$. The integrand $g(\tau) = \mathbf C e^{(t-\tau)\mathbf A}\mathbf B$ is
+continuous, so the mean value of $g$ over $[0, \varepsilon]$ tends to $g(0) = \mathbf C e^{t\mathbf A}\mathbf B$: indeed
+$|y_\varepsilon(t) - g(0)| \leq \sup_{0 \leq \tau \leq \varepsilon}|g(\tau) - g(0)| \to 0$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check on the damped oscillator with $\alpha = 0.5$, $\omega = 2\pi$: feeds the layer a narrow pulse
+and prints its output next to $e^{-\alpha t}\cos(\omega t)$ at a few times.
+:::
+::::
+:::
+
+The last exercise combines the S4D-Real rates with the step sizes Mamba initialises. It turns the time constants of
+@exm-ssm-s4d-real into numbers of tokens, which is the memory length that matters for a language model.
+
+::: {#exr-ssm-memory-in-tokens}
+#### Memory measured in tokens
+
+Under the rule $\bar{\mathbf A} = e^{\Delta\mathbf A}$ (proved in the next unit), the $j$-th coordinate of a diagonal state
+with $A_{jj} = -(j+1)$ decays by the factor $e^{-\Delta(j+1)}$ per token. Mamba initialises $\Delta$ in $[0.001, 0.1]$
+[@guMambaLinearTimeSequence2023, Sec. 3.6]. Compute the number of tokens after which an input's weight is halved for
+$j = 0$ and $j = 15$ at $\Delta = 0.01$, and the range of half-lives for $j = 0$ over the initial $\Delta$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The weight after $k$ tokens is $e^{-\Delta(j+1)k}$, halved when $k = \ln 2/(\Delta(j+1))$. At $\Delta = 0.01$: $69.3$
+tokens for $j = 0$ and $69.3/16 = 4.3$ tokens for $j = 15$. For $j = 0$, $\Delta$ from $0.1$ to $0.001$ gives half-lives
+from $6.9$ to $693$ tokens. A layer with many channels thus covers memory lengths over two orders of magnitude at
+initialisation, before any training.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: initialises a Mamba-style layer with $d_{\text{state}} = 16$, reads its $\Delta$ and $\mathbf A$,
+and prints the smallest and largest half-life $\ln 2/(\Delta |A_{jj}|)$ over its channels.
+:::
+::::
+:::
+::::
+
+## Discretisation
+
+The definition leaves the discretisation rule open. Mamba uses the zero-order hold, which assumes the input constant
+during each step and is then exact, and S4 uses the bilinear method, which replaces the integral of the derivative over a
+step by the trapezoidal rule [@guMambaLinearTimeSequence2023, Sec. 2, eq. (4); @guEfficientlyModelingLong2021, Sec. 2.3,
+eq. (3)]. The theorem derives both, and shows that both keep a stable continuous model stable for every step size, a
+property that the naive Euler rule lacks.
+
+:::: {.statement-box}
+::: {#thm-ssm-discretisation}
+#### Zero-order hold and the bilinear rule
+
+Let $\mathbf A \in \mathbb R^{d_{\text{state}} \times d_{\text{state}}}$, $\mathbf B \in \mathbb R^{d_{\text{state}} \times m}$
+and $\Delta > 0$.
+
+1. **Zero-order hold.** If the input is constant on each step, $\mathbf u(\tau) = \mathbf u_t$ for $(t-1)\Delta \leq
+   \tau < t\Delta$, then the states $\mathbf h_t = \mathbf h(t\Delta)$ of @eq-ssm-continuous satisfy $\mathbf h_t =
+   \bar{\mathbf A}\mathbf h_{t-1} + \bar{\mathbf B}\mathbf u_t$ exactly, with
+   $$
+   \bar{\mathbf A} = e^{\Delta\mathbf A}, \qquad \bar{\mathbf B} = \left(\int_0^\Delta e^{s\mathbf A}\,ds\right)\mathbf B
+   = (\Delta\mathbf A)^{-1}\left(e^{\Delta\mathbf A} - \mathbf I\right)\Delta\mathbf B,
+   $$ {#eq-ssm-zoh}
+   the last form when $\mathbf A$ is invertible.
+2. **Bilinear rule.** If $2/\Delta$ is not an eigenvalue of $\mathbf A$, approximating $\mathbf h_t - \mathbf h_{t-1} =
+   \int_{(t-1)\Delta}^{t\Delta}\mathbf h'$ by $\frac\Delta2\mathbf A(\mathbf h_t + \mathbf h_{t-1}) + \Delta\mathbf B\mathbf
+   u_t$ and solving for $\mathbf h_t$ gives
+   $$
+   \bar{\mathbf A} = \left(\mathbf I - \tfrac\Delta2\mathbf A\right)^{-1}\left(\mathbf I + \tfrac\Delta2\mathbf A\right),
+   \qquad \bar{\mathbf B} = \left(\mathbf I - \tfrac\Delta2\mathbf A\right)^{-1}\Delta\mathbf B.
+   $$ {#eq-ssm-bilinear}
+3. **Stability.** If every eigenvalue of $\mathbf A$ has negative real part, then under either rule every eigenvalue of
+   $\bar{\mathbf A}$ has modulus less than $1$, for every $\Delta > 0$.
+:::
+
+::::
+
+For the zero-order hold, apply the solution formula of @exr-ssm-variation-of-constants on one step, from $t_0 =
+(t-1)\Delta$ to $t\Delta$:
+$$
+\mathbf h(t\Delta) = e^{\Delta\mathbf A}\mathbf h((t-1)\Delta) + \int_{(t-1)\Delta}^{t\Delta} e^{(t\Delta - \tau)\mathbf A}
+\mathbf B\mathbf u(\tau)\,d\tau.
+$$
+The input equals $\mathbf u_t$ on the whole interval except possibly its right end point, which does not change the
+integral, so the integral is $\left(\int_{(t-1)\Delta}^{t\Delta}e^{(t\Delta-\tau)\mathbf A}d\tau\right)\mathbf B\mathbf u_t$,
+and the substitution $s = t\Delta - \tau$ turns it into $\left(\int_0^\Delta e^{s\mathbf A}ds\right)\mathbf B\mathbf u_t$.
+This is the first form of @eq-ssm-zoh. If $\mathbf A$ is invertible, $\frac{d}{ds}\left(\mathbf A^{-1}e^{s\mathbf A}\right)
+= e^{s\mathbf A}$, so $\int_0^\Delta e^{s\mathbf A}ds = \mathbf A^{-1}(e^{\Delta\mathbf A} - \mathbf I) = (\Delta\mathbf A)^{-1}
+(e^{\Delta\mathbf A} - \mathbf I)\Delta$, which gives the second form.
+
+For the bilinear rule, the approximation reads $\left(\mathbf I - \frac\Delta2\mathbf A\right)\mathbf h_t = \left(\mathbf I +
+\frac\Delta2\mathbf A\right)\mathbf h_{t-1} + \Delta\mathbf B\mathbf u_t$. The matrix $\mathbf I - \frac\Delta2\mathbf A$ is
+singular exactly when $1 - \frac\Delta2\lambda = 0$ for an eigenvalue $\lambda$, that is when $\lambda = 2/\Delta$, which
+is excluded; multiplying by its inverse gives @eq-ssm-bilinear. If every eigenvalue has negative real part, the condition
+holds for every $\Delta$.
+
+For stability we use that if $f$ is either $z \mapsto e^{z}$ or the rational function $r(z) = (1 + z/2)/(1 - z/2)$,
+the eigenvalues of $f(\Delta\mathbf A)$ are the numbers $f(\Delta\lambda)$, $\lambda$ an eigenvalue of $\mathbf A$. By the
+Schur decomposition, $\mathbf A = \mathbf U\mathbf R\mathbf U^*$ with $\mathbf U$ unitary and $\mathbf R$ upper triangular
+with the eigenvalues on its diagonal. Powers, sums and inverses of upper triangular matrices are upper triangular with the
+corresponding operations on the diagonal, and so are limits of such series; hence $f(\Delta\mathbf R)$ is upper triangular
+with diagonal entries $f(\Delta\lambda)$, and $f(\Delta\mathbf A) = \mathbf U f(\Delta\mathbf R)\mathbf U^*$ has the same
+eigenvalues. Now let $\operatorname{Re}\lambda < 0$. For the zero-order hold, $|e^{\Delta\lambda}| =
+e^{\Delta\operatorname{Re}\lambda} < 1$. For the bilinear rule, put $z = \Delta\lambda/2$, so $\operatorname{Re}z < 0$;
+then $|1 + z|^2 - |1 - z|^2 = 4\operatorname{Re}z < 0$, so $|r(\Delta\lambda)| = |1 + z|/|1 - z| < 1$. $\square$
+
+The three parts go back to the sources as follows. The zero-order hold formulas are Mamba's equation (4), stated there
+without proof; the bilinear formulas are S4's equation (3), which cites the method; the stability statement is ours,
+and S4 notes that the original parameterisation could become unstable when $\mathbf A$ has eigenvalues in the right
+half-plane [@guEfficientlyModelingLong2021, Sec. 3.4].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example applies both rules to the leaky integrator with a small step. The two discrete models are nearly the
+same, as they should be when the step is small compared with the time constant.
+
+::: {#exm-ssm-discretise-scalar}
+#### The leaky integrator at $\Delta = 0.1$
+
+With $\mathbf A = -1$, $\mathbf B = 1$, $\Delta = 0.1$: the zero-order hold gives $\bar{\mathbf A} = e^{-0.1} = 0.904837$ and
+$\bar{\mathbf B} = (-0.1)^{-1}(e^{-0.1} - 1)(0.1) = 1 - e^{-0.1} = 0.095163$; the bilinear rule gives $\bar{\mathbf A} =
+0.95/1.05 = 0.904762$ and $\bar{\mathbf B} = 0.1/1.05 = 0.095238$. The two $\bar{\mathbf A}$ differ by $7.6 \times 10^{-5}$.
+:::
+
+That difference is predicted by a Taylor expansion. Expanding the two functions of $z = \Delta\lambda$ shows that the
+bilinear rule is a second-order approximation of the exponential.
+
+::: {#exm-ssm-bilinear-order}
+#### The bilinear rule is second order
+
+For $|z| < 2$, $r(z) = (1 + z/2)\sum_{k \geq 0}(z/2)^k = 1 + z + z^2/2 + z^3/4 + O(z^4)$, while $e^z = 1 + z + z^2/2 + z^3/6
++ O(z^4)$. So $e^z - r(z) = -z^3/12 + O(z^4)$. At $z = -0.1$ this is $8.3 \times 10^{-5}$, and the next term, $-z^4/12$,
+brings it to the $7.6 \times 10^{-5}$ of @exm-ssm-discretise-scalar.
+:::
+
+When $\mathbf A$ is singular, the closed form of @eq-ssm-zoh does not apply, but the integral form does. The pure
+integrator is the simplest case.
+
+::: {#exm-ssm-discretise-integrator}
+#### Discretising the pure integrator
+
+With $\mathbf A = 0$: $e^{\Delta\mathbf A} = 1$ and $\int_0^\Delta e^{0}ds = \Delta$, so the zero-order hold gives $\bar{\mathbf A}
+= 1$, $\bar{\mathbf B} = \Delta\mathbf B$, the rule of @exm-ssm-pure-integrator. The bilinear rule gives the same, since
+$\mathbf I \pm \frac\Delta2\mathbf A = \mathbf I$. The closed form is the limit $\lim_{a \to 0}(e^{a\Delta} - 1)/a = \Delta$.
+:::
+
+The forward Euler rule $\bar{\mathbf A} = \mathbf I + \Delta\mathbf A$, $\bar{\mathbf B} = \Delta\mathbf B$ is the first
+approximation one would try. It violates part 3 of the theorem, and a single number shows it.
+
+::: {#exm-ssm-euler-unstable}
+#### Euler's rule is not always stable
+
+For $\mathbf A = -1$ and $\Delta = 2.5$, Euler's rule gives $\bar{\mathbf A} = 1 - 2.5 = -1.5$, so $h_t = (-1.5)^t h_0$ grows
+in modulus and alternates in sign, while the continuous state decays. The zero-order hold gives $e^{-2.5} = 0.082$ and the
+bilinear rule $(1 - 1.25)/(1 + 1.25) = -0.111$, both of modulus less than $1$.
+:::
+
+The leaky integrator under the zero-order hold is a convex combination of the old state and the new input. The weight
+is set by $\Delta$, which is the observation behind Mamba's selection mechanism.
+
+::: {#exm-ssm-zoh-convex}
+#### The step size as a gate
+
+For $\mathbf A = -1$, $\mathbf B = 1$, the zero-order hold gives $h_t = e^{-\Delta}h_{t-1} + (1 - e^{-\Delta})u_t$. A small
+$\Delta$ keeps the state and barely reads the input; a large $\Delta$ forgets the state and copies the input. Mamba
+describes $\Delta$ in exactly these terms: it "controls the balance between how much to focus or ignore the current input"
+[@guMambaLinearTimeSequence2023, Sec. 3.5.2].
+:::
+
+A diagonal $\mathbf A$ makes the zero-order hold act entry by entry. The S4D-Real matrix of @exm-ssm-s4d-real gives the
+following numbers.
+
+::: {#exm-ssm-discretise-diagonal}
+#### Diagonal state matrices
+
+If $\mathbf A = \operatorname{diag}(\lambda_1, \dots, \lambda_{d_{\text{state}}})$, then $e^{\Delta\mathbf A} =
+\operatorname{diag}(e^{\Delta\lambda_j})$ and $\bar B_j = (e^{\Delta\lambda_j} - 1)B_j/\lambda_j$. For $\lambda_j = -j$,
+$j = 1, \dots, 4$, and $\Delta = 0.01$, $\bar{\mathbf A} = \operatorname{diag}(0.99005, 0.98020, 0.97045, 0.96079)$. Computing
+$\bar{\mathbf A}$ costs $d_{\text{state}}$ exponentials, against a matrix exponential for a dense $\mathbf A$.
+:::
+
+The oscillator of @exm-ssm-damped-oscillator shows what the zero-order hold does to a rotation. The discrete state is
+rotated by a fixed angle and shrunk by a fixed factor at each step.
+
+::: {#exm-ssm-discretise-oscillator}
+#### Discretising the damped oscillator
+
+From $e^{t\mathbf A} = e^{-\alpha t}e^{\omega t\mathbf J}$, the zero-order hold gives $\bar{\mathbf A} = e^{-\alpha\Delta}
+\mathbf R(\omega\Delta)$, with $\mathbf R(\theta)$ the rotation by $\theta$. For $\alpha = 0.5$, $\omega = 2\pi$, $\Delta = 0.1$:
+the state shrinks by $e^{-0.05} = 0.9512$ and turns by $0.2\pi$ ($36°$) per step, so ten steps make a full period.
+:::
+
+The bilinear rule also turns a rotation into a rotation, but by a slightly different angle. Without damping this is exact
+in modulus, a property known from the Cayley transform.
+
+::: {#exm-ssm-bilinear-rotation}
+#### The bilinear rule on a pure rotation
+
+For $\mathbf A = \omega\mathbf J$ (no damping) the eigenvalues are $\pm i\omega$, and $\bar{\mathbf A}$ has eigenvalues
+$(1 \pm i\theta)/(1 \mp i\theta)$ with $\theta = \omega\Delta/2$: modulus $1$ and argument $\pm 2\arctan\theta$. Since
+$\bar{\mathbf A}$ is a rational function of $\mathbf J$, it has the form $a\mathbf I + b\mathbf J$, so it is the rotation by
+$2\arctan(\omega\Delta/2)$, which is $0.6088$ instead of $\omega\Delta = 0.6283$ for $\omega = 2\pi$, $\Delta = 0.1$.
+:::
+
+A non-diagonal matrix needs the integral form of the exponential. The HiPPO matrix with two states is lower triangular,
+and its exponential can be written out.
+
+::: {#exm-ssm-discretise-hippo}
+#### The HiPPO matrix with two states
+
+For $\mathbf A = \begin{pmatrix} -1 & 0 \\ -\sqrt3 & -2\end{pmatrix}$ the eigenvalues are $-1$ and $-2$, and
+$$
+e^{\Delta\mathbf A} = \begin{pmatrix} e^{-\Delta} & 0 \\ -\sqrt3\left(e^{-\Delta} - e^{-2\Delta}\right) & e^{-2\Delta}\end{pmatrix},
+$$
+by the formula for the exponential of a $2 \times 2$ triangular matrix, proved in the seventh exercise below. At
+$\Delta = 0.1$ the off-diagonal entry is $-\sqrt3(0.904837 - 0.818731) = -0.149141$.
+:::
+
+The last example compares the two rules when the step is doubled. The zero-order hold is exact, so two steps of size
+$\Delta$ are one step of size $2\Delta$; the bilinear rule only approximates this.
+
+::: {#exm-ssm-resolution}
+#### Changing the step
+
+Under the zero-order hold, $e^{2\Delta\mathbf A} = (e^{\Delta\mathbf A})^2$ and $\int_0^{2\Delta}e^{s\mathbf A}ds = (e^{\Delta\mathbf
+A} + \mathbf I)\int_0^\Delta e^{s\mathbf A}ds$ (split the integral at $\Delta$ and substitute $s = \Delta + s'$), so
+$\bar{\mathbf A}(2\Delta) = \bar{\mathbf A}(\Delta)^2$ and $\bar{\mathbf B}(2\Delta) = (\bar{\mathbf A}(\Delta) + \mathbf I)\bar{\mathbf
+B}(\Delta)$: one step of $2\Delta$ is two steps of $\Delta$ with the same input. For the bilinear rule with $\mathbf A = -1$,
+$\Delta = 0.1$: $r(-0.2) = 0.818182$ but $r(-0.1)^2 = 0.818594$, and the exact $e^{-0.2} = 0.818731$. Mamba lists this kind
+of resolution invariance among the benefits of discretisation [@guMambaLinearTimeSequence2023, Sec. 2].
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise applies both rules to a scalar model with a coarse step. The two rules now give visibly different
+discrete models.
+
+::: {#exr-ssm-discretise-coarse}
+#### A coarse step
+
+Compute $\bar{\mathbf A}$ and $\bar{\mathbf B}$ under both rules for $\mathbf A = -2$, $\mathbf B = 1$, $\Delta = 0.5$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Zero-order hold: $\bar{\mathbf A} = e^{-1} = 0.367879$, $\bar{\mathbf B} = (e^{-1} - 1)/(-2) = 0.316060$. Bilinear:
+$\bar{\mathbf A} = (1 - 0.5)/(1 + 0.5) = 0.333333$, $\bar{\mathbf B} = 0.5/1.5 = 0.333333$. Here $z = \Delta\lambda = -1$, and the
+error $|e^z - r(z)| = 0.035$ is far from small.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: builds one-channel layers with $\mathbf A = -2$, $\mathbf B = 1$, $\Delta = 0.5$ and the two
+discretisation rules and prints their $\bar{\mathbf A}$ and $\bar{\mathbf B}$.
+:::
+::::
+:::
+
+The closed form of @eq-ssm-zoh needs an invertible $\mathbf A$. The second exercise gives a series that works for every
+$\mathbf A$ and agrees with the closed form when both apply.
+
+::: {#exr-ssm-zoh-series}
+#### A series for the input matrix
+
+Prove that $\int_0^\Delta e^{s\mathbf A}ds = \sum_{k \geq 0}\Delta^{k+1}\mathbf A^k/(k+1)!$ for every square $\mathbf A$, and
+that this equals $\mathbf A^{-1}(e^{\Delta\mathbf A} - \mathbf I)$ when $\mathbf A$ is invertible.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The series $\sum_k s^k\mathbf A^k/k!$ converges uniformly on $[0, \Delta]$ (its terms are bounded in norm by
+$\Delta^k\lVert\mathbf A\rVert^k/k!$), so it can be integrated term by term: $\int_0^\Delta s^k ds = \Delta^{k+1}/(k+1)$ gives
+the series. Multiplying it by $\mathbf A$ gives $\sum_{k \geq 0}\Delta^{k+1}\mathbf A^{k+1}/(k+1)! = e^{\Delta\mathbf A} - \mathbf
+I$, so when $\mathbf A$ is invertible the series is $\mathbf A^{-1}(e^{\Delta\mathbf A} - \mathbf I)$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check on a singular $\mathbf A = \begin{pmatrix}0 & 1\\ 0 & 0\end{pmatrix}$: prints the
+zero-order-hold $\bar{\mathbf B}$ that the layer computes next to the series value $(\Delta^2/2, \Delta)^\top$ for
+$\mathbf B = (0, 1)^\top$.
+:::
+::::
+:::
+
+Euler's rule failed in @exm-ssm-euler-unstable for a large step. The third exercise finds the largest stable step for a
+diagonal model and compares it with the steps Mamba uses.
+
+::: {#exr-ssm-euler-bound}
+#### The stable steps of Euler's rule
+
+For a diagonal $\mathbf A$ with real eigenvalues $\lambda_j < 0$, show that Euler's rule $\bar{\mathbf A} = \mathbf I +
+\Delta\mathbf A$ is stable (all $|1 + \Delta\lambda_j| < 1$) if and only if $\Delta < 2/\max_j|\lambda_j|$. Evaluate the
+bound for the S4D-Real matrix with $d_{\text{state}} = 64$ and compare it with Mamba's initial range $\Delta \in [0.001, 0.1]$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For real $\lambda < 0$ and $\Delta > 0$, $1 + \Delta\lambda < 1$ always, and $1 + \Delta\lambda > -1$ if and only if $\Delta
+< 2/|\lambda|$; the condition must hold for every $j$, hence for the largest $|\lambda_j|$. For S4D-Real with $64$ states,
+$\max|\lambda_j| = 64$ and the bound is $\Delta < 1/32 = 0.03125$. Steps up to $0.1$ would make the fastest coordinates
+diverge under Euler's rule, but not under the zero-order hold, by part 3 of @thm-ssm-discretisation.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: builds a 64-state S4D-Real layer with $\Delta = 0.1$ and prints the largest modulus of the
+diagonal of $\bar{\mathbf A}$ under the zero-order hold and under Euler's rule.
+:::
+::::
+:::
+
+The stability part of the theorem rests on a property of the map $r$. The fourth exercise proves that property in full:
+$r$ maps the left half-plane onto the unit disc and the imaginary axis onto the unit circle.
+
+::: {#exr-ssm-cayley}
+#### The bilinear map of the plane
+
+Let $r(z) = (1 + z/2)/(1 - z/2)$. Prove that $|r(z)| < 1$ if $\operatorname{Re}z < 0$, $|r(z)| = 1$ if $\operatorname{Re}z
+= 0$, and that every $w$ with $|w| < 1$ is $r(z)$ for exactly one $z$ with $\operatorname{Re}z < 0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With $z = 2\zeta$, $|1 + \zeta|^2 - |1 - \zeta|^2 = 4\operatorname{Re}\zeta$, which is negative, zero or positive with
+$\operatorname{Re}z$; this gives the first two claims. For the third, solve $w = (1 + \zeta)/(1 - \zeta)$: $\zeta = (w - 1)/
+(w + 1)$, defined for $w \neq -1$, hence for $|w| < 1$, and unique. Then $\operatorname{Re}\zeta = \operatorname{Re}\big((w-1)
+(\bar w + 1)\big)/|w + 1|^2 = (|w|^2 - 1)/|w + 1|^2 < 0$, so $z = 2\zeta$ has negative real part.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check on a grid of eigenvalues with negative real part: builds bilinear-discretised diagonal
+layers and prints the largest modulus of the diagonal of $\bar{\mathbf A}$.
+:::
+::::
+:::
+
+The two rules agree on $\bar{\mathbf A}$ to second order. The fifth exercise does the same comparison for $\bar{\mathbf B}$,
+where the first difference appears in the third-order term.
+
+::: {#exr-ssm-input-matrix-order}
+#### Comparing the input matrices
+
+Expand $\bar{\mathbf B}$ in powers of $\Delta$ under both rules and show that they agree up to $O(\Delta^3)$ and differ in
+the $\Delta^3$ term.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+By @exr-ssm-zoh-series, the zero-order hold gives $\bar{\mathbf B} = (\Delta\mathbf I + \Delta^2\mathbf A/2 + \Delta^3\mathbf
+A^2/6 + O(\Delta^4))\mathbf B$. For $\Delta\lVert\mathbf A\rVert < 2$ the Neumann series gives $(\mathbf I - \frac\Delta2\mathbf
+A)^{-1} = \mathbf I + \frac\Delta2\mathbf A + \frac{\Delta^2}{4}\mathbf A^2 + O(\Delta^3)$, so the bilinear rule gives
+$\bar{\mathbf B} = (\Delta\mathbf I + \Delta^2\mathbf A/2 + \Delta^3\mathbf A^2/4 + O(\Delta^4))\mathbf B$. The terms in $\Delta$
+and $\Delta^2$ agree; the $\Delta^3$ terms are $\mathbf A^2\mathbf B/6$ and $\mathbf A^2\mathbf B/4$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check for $\mathbf A = -1$, $\mathbf B = 1$: prints the difference of the two rules' $\bar{\mathbf B}$
+at $\Delta = 0.1, 0.05, 0.025$, which should shrink by about $8$ at each halving.
+:::
+::::
+:::
+
+A third rule, the backward Euler rule, is stable like the two of the theorem but only first-order accurate. The sixth
+exercise proves both facts and shows that the bilinear rule lies between the forward and backward rules.
+
+::: {#exr-ssm-backward-euler}
+#### The backward Euler rule
+
+The backward Euler rule sets $\mathbf h_t - \mathbf h_{t-1} = \Delta(\mathbf A\mathbf h_t + \mathbf B\mathbf u_t)$. Write
+its $\bar{\mathbf A}$, prove that it is stable for every $\Delta$ when the eigenvalues of $\mathbf A$ have negative real
+part, and find the first term of $e^z - 1/(1 - z)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Solving gives $\bar{\mathbf A} = (\mathbf I - \Delta\mathbf A)^{-1}$ and $\bar{\mathbf B} = (\mathbf I - \Delta\mathbf A)^{-1}\Delta
+\mathbf B$; the inverse exists because $1 - \Delta\lambda$ has real part greater than $1$. By the argument of part 3 of the
+theorem, the eigenvalues of $\bar{\mathbf A}$ are $1/(1 - \Delta\lambda)$, and $|1 - \Delta\lambda| \geq \operatorname{Re}(1
+- \Delta\lambda) > 1$, so they have modulus less than $1$. Finally $1/(1 - z) = 1 + z + z^2 + O(z^3)$, so $e^z - 1/(1-z) =
+-z^2/2 + O(z^3)$: the error is of second order in one step, one order worse than the bilinear rule, which averages the
+forward and backward derivatives.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check for $\mathbf A = -1$, $\Delta = 0.1$: prints $e^{-0.1}$ next to the $\bar{\mathbf A}$ of the
+forward Euler, backward Euler and bilinear rules.
+:::
+::::
+:::
+
+The HiPPO example used a formula for the exponential of a triangular $2 \times 2$ matrix. The seventh exercise proves it.
+
+::: {#exr-ssm-triangular-exponential}
+#### Exponential of a triangular matrix
+
+Let $\mathbf M = \begin{pmatrix} a & 0 \\ c & b\end{pmatrix}$ with $a \neq b$. Prove that $e^{\mathbf M} = \begin{pmatrix}
+e^a & 0 \\ c\,(e^a - e^b)/(a - b) & e^b\end{pmatrix}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By induction $\mathbf M^k = \begin{pmatrix} a^k & 0 \\ c_k & b^k\end{pmatrix}$ with $c_k = c\sum_{i+j = k-1}a^ib^j = c\,(a^k
+- b^k)/(a - b)$: indeed $\mathbf M^{k+1} = \mathbf M\mathbf M^k$ has lower-left entry $c\,a^k + b\,c_k = c\,(a^{k+1} - b^{k+1})
+/(a - b)$. Summing $\mathbf M^k/k!$ gives the diagonal $e^a$, $e^b$ and the lower-left entry $c\sum_k (a^k - b^k)/(k!(a-b))
+= c\,(e^a - e^b)/(a - b)$. With $\mathbf M = \Delta\mathbf A$ for the HiPPO matrix, $a = -\Delta$, $b = -2\Delta$, $c =
+-\sqrt3\Delta$, which gives @exm-ssm-discretise-hippo.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check at $\Delta = 0.1$: initialises a two-state HiPPO layer and prints its zero-order-hold
+$\bar{\mathbf A}$ next to the formula.
+:::
+::::
+:::
+
+The step size has two limits with a clear meaning. The eighth exercise computes them for a diagonal model under the
+zero-order hold, which is the mechanism Mamba invokes to ignore a token or to reset the state.
+
+::: {#exr-ssm-step-limits}
+#### Small and large steps
+
+For a diagonal $\mathbf A$ with $\lambda_j < 0$ under the zero-order hold, find the limits of $\bar A_j$ and $\bar B_j$ as
+$\Delta \to 0$ and as $\Delta \to \infty$, and describe $\mathbf h_t$ in each case.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\bar A_j = e^{\Delta\lambda_j}$ and $\bar B_j = (1 - e^{\Delta\lambda_j})B_j/|\lambda_j|$. As $\Delta \to 0$: $\bar A_j \to 1$,
+$\bar B_j \to 0$ (with $\bar B_j/\Delta \to B_j$), so $\mathbf h_t \to \mathbf h_{t-1}$: the token is ignored. As $\Delta \to
+\infty$: $\bar A_j \to 0$, $\bar B_j \to B_j/|\lambda_j|$, so $h_{t,j} \to B_ju_t/|\lambda_j|$, the steady state of the
+continuous model for the input $u_t$: the past is forgotten. These are Mamba's "$\Delta \to 0$ represents a transient input
+that is ignored" and "large $\Delta \to \infty$ ... forgetting its current state" [@guMambaLinearTimeSequence2023, Sec. 3.5.2].
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: builds a one-channel layer with $\mathbf A = -1$ and prints $\bar{\mathbf A}$ and $\bar{\mathbf B}$ for
+$\Delta = 10^{-4}, 1, 10^{4}$.
+:::
+::::
+:::
+
+S4 remarks that discretisation commutes with a change of basis of the state. The ninth exercise proves this for both
+rules, which justifies discretising after diagonalising.
+
+::: {#exr-ssm-conjugation-commutes}
+#### Discretisation commutes with conjugation
+
+Let $\mathbf T$ be invertible and $\tilde{\mathbf A} = \mathbf T^{-1}\mathbf A\mathbf T$, $\tilde{\mathbf B} = \mathbf T^{-1}\mathbf
+B$. Prove that under either rule the discretised pair of $(\tilde{\mathbf A}, \tilde{\mathbf B})$ is $(\mathbf T^{-1}\bar{\mathbf
+A}\mathbf T, \mathbf T^{-1}\bar{\mathbf B})$ [@guEfficientlyModelingLong2021, Sec. 3.2, footnote 2].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$(\mathbf T^{-1}\mathbf A\mathbf T)^k = \mathbf T^{-1}\mathbf A^k\mathbf T$, so every power series and every polynomial
+$f$ satisfies $f(\tilde{\mathbf A}) = \mathbf T^{-1}f(\mathbf A)\mathbf T$, and so does an inverse: $(\mathbf T^{-1}\mathbf M\mathbf
+T)^{-1} = \mathbf T^{-1}\mathbf M^{-1}\mathbf T$. Zero-order hold: $e^{\Delta\tilde{\mathbf A}} = \mathbf T^{-1}e^{\Delta\mathbf
+A}\mathbf T$ and, by @exr-ssm-zoh-series, $\int_0^\Delta e^{s\tilde{\mathbf A}}ds\,\tilde{\mathbf B} = \mathbf T^{-1}\left(\int_0^\Delta
+e^{s\mathbf A}ds\right)\mathbf T\mathbf T^{-1}\mathbf B = \mathbf T^{-1}\bar{\mathbf B}$. Bilinear: $(\mathbf I - \frac\Delta2
+\tilde{\mathbf A})^{-1} = \mathbf T^{-1}(\mathbf I - \frac\Delta2\mathbf A)^{-1}\mathbf T$, and the same computation applies to
+both factors of $\bar{\mathbf A}$ and to $\bar{\mathbf B}$. With @exr-ssm-discrete-conjugation, the discrete models have the
+same outputs.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check on the damped oscillator and its complex diagonal form: discretises both with each rule and
+prints the largest difference between $\mathbf T^{-1}\bar{\mathbf A}\mathbf T$ and the discretised diagonal matrix.
+:::
+::::
+:::
+
+The last exercise measures how far the bilinear rule drifts from the exact discrete model over many steps. The error of
+one step is of third order, but it accumulates, and a telescoping identity bounds the accumulation.
+
+::: {#exr-ssm-bilinear-drift}
+#### Error over many steps
+
+Let $a, b \in \mathbb C$ with $|a|, |b| \leq \mu$. Prove that $|a^n - b^n| \leq n\mu^{n-1}|a - b|$. Apply it to $a = e^z$,
+$b = r(z)$ with $z = -0.01$ (that is $\lambda = -1$, $\Delta = 0.01$) and $n = 1000$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$a^n - b^n = (a - b)\sum_{k=0}^{n-1}a^kb^{n-1-k}$, and each of the $n$ terms has modulus at most $\mu^{n-1}$. For $z =
+-0.01$: $e^z = 0.99004983$, $r(z) = 0.995/1.005 = 0.99004975$, so $|a - b| = 8.3 \times 10^{-8}$ (close to $|z|^3/12$) and
+$\mu = e^{-0.01}$. The bound is $1000\,e^{-9.99} \times 8.3 \times 10^{-8} = 3.8 \times 10^{-9}$, which is also the actual
+difference $|e^{-10} - r(-0.01)^{1000}|$ to two digits. The decay of both powers keeps the accumulated error of a stable
+model small.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check for $\mathbf A = -1$, $\Delta = 0.01$: runs the zero-order-hold and bilinear layers for $1000$
+steps from the state $1$ with zero input and prints the difference of the final states.
+:::
+::::
+:::
+::::
+
+## Recurrent and convolutional views
+
+A discrete model with constant matrices can be run in two ways. Run as a recurrence, it reads one token at a time with a
+state of fixed size, which suits generation; unrolled, every output is a weighted sum of the inputs with weights that
+depend only on the distance between positions, a causal convolution that can be computed for all positions at once,
+which suits training. S4 calls the weights "the SSM convolution kernel" [@guEfficientlyModelingLong2021, Sec. 2.4,
+eqs. (4)-(5)], and Mamba describes the two modes as convolutional for training and recurrent for inference
+[@guMambaLinearTimeSequence2023, Sec. 2]. The theorem proves the equivalence and counts the cost of a recurrent step against
+that of a step of causal attention (@def-sup-scaled-dot-product-attention, @def-sup-multi-head-attention).
+
+:::: {.statement-box}
+::: {#thm-ssm-convolutional-view}
+#### The two views of a time-invariant SSM and their cost
+
+Let $(\bar{\mathbf A}, \bar{\mathbf B}, \mathbf C, \mathbf D)$ be a discrete state-space model with one input and one output,
+and define its **convolution kernel** by
+$$
+\kappa_k = \mathbf C\bar{\mathbf A}^k\bar{\mathbf B} \qquad (k = 0, 1, 2, \dots), \qquad
+\boldsymbol\kappa = (\mathbf C\bar{\mathbf B}, \mathbf C\bar{\mathbf A}\bar{\mathbf B}, \mathbf C\bar{\mathbf A}^2\bar{\mathbf B}, \dots).
+$$ {#eq-ssm-kernel}
+
+1. **Equivalence.** For every input $u_1, \dots, u_n$, the outputs of @eq-ssm-discrete are
+   $y_t = \sum_{s=1}^{t}\kappa_{t-s}u_s + \mathbf Du_t$ for $t = 1, \dots, n$.
+2. **Recurrent cost.** If $\bar{\mathbf A}$ is diagonal, one step $(\mathbf h_{t-1}, u_t) \mapsto (\mathbf h_t, y_t)$ takes
+   $3d_{\text{state}} + 1$ multiplications and keeps $d_{\text{state}}$ numbers of state, whatever $t$. A layer of $d$
+   channels takes $d(3d_{\text{state}} + 1)$ multiplications per token and $n\,d(3d_{\text{state}} + 1)$ for a sequence of
+   $n$ tokens, with $d\,d_{\text{state}}$ numbers of state.
+3. **Attention cost.** Causal multi-head attention of width $d$ (any number $h$ of heads, $d_k = d/h$) at position $t$,
+   given the queries, keys and values, takes $2td$ multiplications in its score and weighted-sum products and keeps the
+   $2td$ numbers of the keys and values of positions $1, \dots, t$; over $n$ positions this is $n(n+1)d$ multiplications.
+:::
+
+::::
+
+For part 1, we first show by induction that $\mathbf h_t = \sum_{s=1}^t\bar{\mathbf A}^{t-s}\bar{\mathbf B}u_s$. For $t = 0$ both
+sides are $\mathbf 0$ (an empty sum). If the formula holds for $t - 1$, then
+$$
+\mathbf h_t = \bar{\mathbf A}\sum_{s=1}^{t-1}\bar{\mathbf A}^{t-1-s}\bar{\mathbf B}u_s + \bar{\mathbf B}u_t
+= \sum_{s=1}^{t-1}\bar{\mathbf A}^{t-s}\bar{\mathbf B}u_s + \bar{\mathbf A}^0\bar{\mathbf B}u_t = \sum_{s=1}^{t}\bar{\mathbf A}^{t-s}
+\bar{\mathbf B}u_s.
+$$
+Multiplying by $\mathbf C$ and adding $\mathbf Du_t$ gives $y_t = \sum_{s=1}^t\mathbf C\bar{\mathbf A}^{t-s}\bar{\mathbf B}u_s +
+\mathbf Du_t = \sum_{s=1}^t\kappa_{t-s}u_s + \mathbf Du_t$. The weight of $u_s$ in $y_t$ depends on $t$ and $s$ only through
+$t - s$, which is what makes the sum a convolution.
+
+For part 2, write $\bar{\mathbf A} = \operatorname{diag}(\bar a_1, \dots, \bar a_{d_{\text{state}}})$. The update $h_{t,j} =
+\bar a_jh_{t-1,j} + \bar B_ju_t$ takes two multiplications per coordinate, $2d_{\text{state}}$ in all, and the output
+$y_t = \sum_jC_jh_{t,j} + \mathbf Du_t$ takes $d_{\text{state}} + 1$. Only $\mathbf h_t$ is needed for the next step, so the
+state is $d_{\text{state}}$ numbers, and neither count involves $t$. The channels of a layer are independent, so the
+counts multiply by $d$, and the $n$ steps of a sequence by $n$.
+
+For part 3, a head $i$ at position $t$ has a query $\mathbf q_t^{(i)} \in \mathbb R^{d_k}$ and needs the keys and values
+$\mathbf k_s^{(i)}, \mathbf v_s^{(i)} \in \mathbb R^{d_k}$ of all $s \leq t$: these $2td_k$ numbers per head, $2td$ for the $h$
+heads, must be kept. The $t$ scores $\mathbf q_t^{(i)\top}\mathbf k_s^{(i)}$ take $td_k$ multiplications and the weighted sum
+$\sum_s\alpha_{ts}\mathbf v_s^{(i)}$ another $td_k$, so $2td_k$ per head and $2td$ for the layer. Summing over positions,
+$\sum_{t=1}^n2td = n(n+1)d$. $\square$
+
+Part 1 is S4's equations (4) and (5), written there by unrolling the first three steps; part 3 is the per-token form
+of the $O(n^2d)$ cost of attention stated in Fundamentals of Machine Learning (@sec-sup-transformers). S4's Table 1
+compares the same quantities asymptotically [@guEfficientlyModelingLong2021, Sec. 3.3, Table 1], and Mamba states the
+contrast as "recurrent models are efficient because they have a finite state, implying constant-time inference and
+linear-time training", while attention "explicitly does not compress context at all" [@guMambaLinearTimeSequence2023,
+Sec. 3.1].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example runs both views on three tokens. The numbers are small enough to follow by hand and show the two
+computations agreeing.
+
+::: {#exm-ssm-views-by-hand}
+#### Both views on three tokens
+
+Take $\bar{\mathbf A} = 0.5$, $\bar{\mathbf B} = \mathbf C = 1$, $\mathbf D = 0$ and $u = (1, 2, 3)$. Recurrence: $h_1 = 1$, $h_2
+= 0.5 + 2 = 2.5$, $h_3 = 1.25 + 3 = 4.25$. Convolution: $\boldsymbol\kappa = (1, 0.5, 0.25, \dots)$ and $y_3 = 0.25 \cdot 1 + 0.5
+\cdot 2 + 1 \cdot 3 = 4.25$. Both give $y = (1, 2.5, 4.25)$.
+:::
+
+The leaky integrator under the zero-order hold has a geometric kernel. It is an exponential moving average, and the kernel
+makes the weights explicit.
+
+::: {#exm-ssm-ema-kernel}
+#### The kernel of an exponential moving average
+
+From @exm-ssm-zoh-convex, $\bar{\mathbf A} = e^{-\Delta}$, $\bar{\mathbf B} = 1 - e^{-\Delta}$, $\mathbf C = 1$, so $\kappa_k = (1 -
+e^{-\Delta})e^{-k\Delta}$. The weights are positive and $\sum_{k \geq 0}\kappa_k = 1$: $y_t$ is a weighted average of the inputs
+with exponentially decreasing weights, apart from the missing mass $e^{-t\Delta}$ of the positions before the first token.
+:::
+
+The kernel of the damped oscillator is a damped wave. The figure compares the kernels of the two discretisations with the
+continuous impulse response of @exr-ssm-impulse-response.
+
+::: {#exm-ssm-oscillator-kernel}
+#### The kernel of the damped oscillator
+
+With $\alpha = 0.5$, $\omega = 2\pi$, $\mathbf B = (1, 0)^\top$, $\mathbf C = (1, 0)$ and $\Delta = 0.1$, both kernels follow
+$\Delta e^{-\alpha t}\cos(\omega t)$ at $t = k\Delta$. Under the zero-order hold the kernel is exactly $\kappa_k =
+\int_{k\Delta}^{(k+1)\Delta}\mathbf Ce^{s\mathbf A}\mathbf B\,ds$ (substitute @eq-ssm-zoh in @eq-ssm-kernel), the integral of
+the impulse response over the $k$-th step: $\kappa_k/\Delta$ is close to the value of the curve at $(k + \tfrac12)\Delta$, half a step after the point where it is plotted.
+
+![The kernel $\kappa_k/\Delta$ of a damped oscillator discretised with step $0.1$ by the zero-order hold (dots) and the
+bilinear rule (squares), against the continuous impulse response $\mathbf Ce^{t\mathbf A}\mathbf B$ (line). Both kernels
+decay like $e^{-t/2}$ and oscillate with period $1$.](figures/ssm-kernel.svg){#fig-ssm-kernel width=80%}
+:::
+
+On a sequence of length $n$, the convolution is a matrix product. The matrix is lower triangular and Toeplitz, as
+@exm-ssm-matrix-form found for $n = 3$.
+
+::: {#exm-ssm-toeplitz}
+#### The Toeplitz matrix of the kernel
+
+For $n = 4$ and $\mathbf D = 0$,
+$$
+\mathbf y = \begin{pmatrix}\kappa_0 & 0 & 0 & 0 \\ \kappa_1 & \kappa_0 & 0 & 0 \\ \kappa_2 & \kappa_1 & \kappa_0 & 0 \\
+\kappa_3 & \kappa_2 & \kappa_1 & \kappa_0\end{pmatrix}\mathbf u.
+$$
+The $n(n+1)/2$ entries of the matrix are determined by the $n$ numbers $\kappa_0, \dots, \kappa_{n-1}$; this is the structure
+that a fast algorithm exploits.
+:::
+
+A diagonal $\bar{\mathbf A}$ turns the kernel into a sum of geometric sequences. S4 calls the result a Vandermonde product
+and notes that it is cheap to compute [@guEfficientlyModelingLong2021, Sec. 3.1].
+
+::: {#exm-ssm-vandermonde}
+#### The kernel of a diagonal model
+
+If $\bar{\mathbf A} = \operatorname{diag}(\bar a_1, \dots, \bar a_{d_{\text{state}}})$, then $\kappa_k = \sum_jC_j\bar B_j\bar
+a_j^k$: the vector $(\kappa_0, \dots, \kappa_{n-1})$ is the product of the $n \times d_{\text{state}}$ Vandermonde matrix
+$(\bar a_j^k)$ with the vector $(C_j\bar B_j)$. Computed directly, it takes about $2nd_{\text{state}}$ multiplications, against
+$nd_{\text{state}}^2$ for the repeated products $\bar{\mathbf A}^k\bar{\mathbf B}$ with a dense $\bar{\mathbf A}$.
+:::
+
+Part 2 of the theorem in numbers: a channel count and a state size of the order of a small Mamba model. The count is the
+same for the first token and for the hundred-thousandth.
+
+::: {#exm-ssm-recurrent-step-cost}
+#### The cost of one recurrent step
+
+With $2 \times 768 = 1536$ channels (the expanded width of @exr-ssm-state-size) and $d_{\text{state}} = 16$, one token
+takes $1536 \times 49 = 75\,264$ multiplications in the SSM of one block and keeps $1536 \times 16 = 24\,576$ numbers of
+state. Both numbers are independent of the position $t$.
+:::
+
+Part 3 in numbers: an attention layer of width $768$ at position $2048$. The comparison with the previous example is the
+main argument for SSMs at long context.
+
+::: {#exm-ssm-attention-step-cost}
+#### The cost of one attention step
+
+For $d = 768$ at $t = 2048$, one step of attention takes $2 \times 2048 \times 768 = 3\,145\,728$ multiplications in its
+score and weighted-sum products and keeps $3\,145\,728$ cached numbers, $128$ times the state of
+@exm-ssm-recurrent-step-cost. At $t = 8192$ the ratio is $512$; it grows linearly with $t$.
+:::
+
+The whole sequence follows by summing over positions. The ratio of the totals grows like $n$, so a long sequence makes the
+difference large.
+
+::: {#exm-ssm-sequence-cost}
+#### The cost of a whole sequence
+
+For $n = 2048$, the SSM block of @exm-ssm-recurrent-step-cost takes $2048 \times 75\,264 \approx 1.54 \times 10^8$
+multiplications and the attention layer $n(n+1)d = 2048 \times 2049 \times 768 \approx 3.22 \times 10^9$, about $21$ times more.
+At $n = 32\,768$ the ratio is about $334$. These counts leave out the projections, which cost $O(d^2)$ per token in both
+architectures.
+:::
+
+Training does not need the recurrence: given the kernel, all outputs come from one convolution, which the fast Fourier
+transform computes. Mamba compares the costs of the two modes, and the comparison is closer than one might expect.
+
+::: {#exm-ssm-fft-vs-recurrence}
+#### Convolution or recurrence for training
+
+Mamba notes that "the naive recurrent computation uses $O(BLDN)$ FLOPs while the convolutional computation uses
+$O(BLD\log(L))$ FLOPs, and the former has a lower constant factor" [@guMambaLinearTimeSequence2023, Sec. 3.3.2], in its
+symbols for batch, length, channels and state. In this section's symbols, per channel the recurrence costs about
+$3nd_{\text{state}}$ and the FFT convolution a multiple of $n\log_2 n$: for $n = 2048$ and $d_{\text{state}} = 16$, $3
+d_{\text{state}} = 48$ against $\log_2 n = 11$ times a constant of several units. The recurrence was avoided for another
+reason: it is sequential and materialises all states, which the convolution does not.
+:::
+
+The last example uses both views on one model. It is how an LTI SSM is used in practice: trained in the convolutional view
+and run in the recurrent view, which give the same outputs by part 1.
+
+::: {#exm-ssm-train-and-generate}
+#### Training with one view and generating with the other
+
+A model with kernel $\boldsymbol\kappa$ is trained on sequences of length $n$ by computing $\mathbf y = \boldsymbol\kappa * \mathbf
+u$ for all positions at once. To generate, the prompt $u_1, \dots, u_{t}$ is run through the recurrence, keeping only $\mathbf
+h_t$, and each new token costs one step of part 2. By part 1 the generated outputs are those the trained convolution would
+compute; the model needs no cache of past tokens, unlike attention, whose cache grows by $2d$ numbers per token and layer
+(part 3).
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise computes a kernel directly from the definition. The model has two state coordinates with eigenvalues
+of opposite signs, so the kernel has a pattern.
+
+::: {#exr-ssm-kernel-alternating}
+#### A kernel by hand
+
+Compute $\kappa_0, \dots, \kappa_3$ for $\bar{\mathbf A} = \operatorname{diag}(0.5, -0.5)$, $\bar{\mathbf B} = (1, 1)^\top$,
+$\mathbf C = (1, 1)$, and the output for the input $u = (1, 1, 1, 1)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\kappa_k = 0.5^k + (-0.5)^k$: $\kappa = (2, 0, 0.5, 0)$. Then $y_t = \sum_{k=0}^{t-1}\kappa_k$: $y = (2, 2, 2.5, 2.5)$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: sets the discrete parameters of a two-state layer to these values, prints its convolution kernel
+and runs it on four ones in recurrent mode.
+:::
+::::
+:::
+
+The kernel is the response of the discrete model to a single unit input. The second exercise proves this, the discrete
+counterpart of @exr-ssm-impulse-response.
+
+::: {#exr-ssm-kernel-impulse}
+#### The kernel is the impulse response
+
+Let $u = (1, 0, 0, \dots, 0)$. Prove that $y_1 = \kappa_0 + \mathbf D$ and $y_t = \kappa_{t-1}$ for $t \geq 2$. Conclude
+that the outputs of a model on all inputs determine $\kappa_k$ for $k \geq 1$ and the sum $\kappa_0 + \mathbf D$, and no more.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By part 1 of @thm-ssm-convolutional-view, $y_t = \kappa_{t-1}u_1 + \mathbf Du_t$, which is $\kappa_0 + \mathbf D$ for $t = 1$
+and $\kappa_{t-1}$ for $t \geq 2$. So the outputs on this input give $\kappa_0 + \mathbf D$ and every $\kappa_k$ with $k \geq
+1$. Conversely, part 1 shows that the outputs on any input are computed from exactly these numbers: $y_t = (\kappa_0 +
+\mathbf D)u_t + \sum_{s<t}\kappa_{t-s}u_s$. So two models with the same $\kappa_k$ ($k \geq 1$) and the same $\kappa_0 + \mathbf
+D$ have the same outputs, even if, for example, one has $\mathbf C\bar{\mathbf B}$ larger by $c$ and $\mathbf D$ smaller by $c$. The
+kernel and $\mathbf D$ are determined separately once one of them is fixed, for instance when $\mathbf D = 0$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: runs a trained-from-configuration SSM layer on a unit impulse and prints the first outputs next to
+the kernel it reports.
+:::
+::::
+:::
+
+Conjugate models have the same outputs, so by the previous exercise they have the same kernel. The third exercise proves
+it directly from @eq-ssm-kernel.
+
+::: {#exr-ssm-kernel-conjugation}
+#### Conjugation leaves the kernel unchanged
+
+Prove that $(\mathbf T^{-1}\bar{\mathbf A}\mathbf T, \mathbf T^{-1}\bar{\mathbf B}, \mathbf C\mathbf T)$ has the same kernel as
+$(\bar{\mathbf A}, \bar{\mathbf B}, \mathbf C)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$(\mathbf T^{-1}\bar{\mathbf A}\mathbf T)^k = \mathbf T^{-1}\bar{\mathbf A}^k\mathbf T$, since the inner factors $\mathbf T\mathbf
+T^{-1}$ cancel. So $\mathbf C\mathbf T(\mathbf T^{-1}\bar{\mathbf A}\mathbf T)^k\mathbf T^{-1}\bar{\mathbf B} = \mathbf C\bar{\mathbf
+A}^k\bar{\mathbf B} = \kappa_k$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check on the damped oscillator: prints the kernels of the real model and of its complex diagonal
+form and their largest difference.
+:::
+::::
+:::
+
+The kernel does not determine the model, even up to conjugation. The fourth exercise builds two models with different
+state dimensions and the same kernel.
+
+::: {#exr-ssm-kernel-not-unique}
+#### Different models, one kernel
+
+Let $(\bar{\mathbf A}, \bar{\mathbf B}, \mathbf C)$ have state dimension $d_{\text{state}}$. Add one coordinate:
+$\bar{\mathbf A}' = \operatorname{diag}(\bar{\mathbf A}, a)$, $\bar{\mathbf B}' = (\bar{\mathbf B}^\top, 0)^\top$, $\mathbf C' = (\mathbf C,
+c)$. Prove that the kernels are equal, and explain why the two models cannot be conjugate.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\bar{\mathbf A}'^k = \operatorname{diag}(\bar{\mathbf A}^k, a^k)$, so $\bar{\mathbf A}'^k\bar{\mathbf B}' = ((\bar{\mathbf A}^k\bar{\mathbf
+B})^\top, 0)^\top$ and $\mathbf C'\bar{\mathbf A}'^k\bar{\mathbf B}' = \mathbf C\bar{\mathbf A}^k\bar{\mathbf B}$. The new coordinate starts at
+$0$ and receives no input, so it stays $0$ and never reaches the output. Conjugate models have matrices of the same size, and
+these have sizes $d_{\text{state}}$ and $d_{\text{state}} + 1$, so they are not conjugate.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: builds the two layers and prints both kernels and the largest difference of their outputs on a
+random sequence.
+:::
+::::
+:::
+
+Training uses the convolution, and the fast Fourier transform computes circular convolutions. The fifth exercise reduces
+the causal convolution of part 1 to a circular one by padding with zeros.
+
+::: {#exr-ssm-zero-padding}
+#### Causal convolution by zero padding
+
+Let $\boldsymbol\kappa, \mathbf u \in \mathbb R^n$ and extend both by $n$ zeros to $\tilde{\boldsymbol\kappa}, \tilde{\mathbf u} \in
+\mathbb R^{2n}$, indexed from $0$. The circular convolution is $(\tilde{\boldsymbol\kappa} \circledast \tilde{\mathbf u})_i =
+\sum_{j=0}^{2n-1}\tilde\kappa_{(i-j)\bmod 2n}\tilde u_j$. Prove that for $0 \leq i < n$ it equals $\sum_{j=0}^{i}\kappa_{i-j}u_j$,
+the causal convolution.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Terms with $j \geq n$ vanish since $\tilde u_j = 0$. For $0 \leq j < n$ and $0 \leq i < n$: if $j \leq i$, $(i - j)\bmod 2n
+= i - j < n$ and $\tilde\kappa_{i-j} = \kappa_{i-j}$; if $j > i$, $(i - j)\bmod 2n = 2n + i - j \geq n + 1$, so $\tilde\kappa = 0$.
+Only the terms $j \leq i$ remain, with the weights $\kappa_{i-j}$. Without the padding, the terms $j > i$ would pick up
+$\kappa_{n+i-j}$, the wrap-around that would make position $i$ see future inputs.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check for $n = 8$: computes a layer's output in convolutional mode and in recurrent mode and prints
+the largest difference.
+:::
+::::
+:::
+
+Memory at generation time is where the two architectures differ most. The sixth exercise compares a whole network of
+each kind at a long context.
+
+::: {#exr-ssm-cache-vs-state}
+#### Cache against state for a whole network
+
+Compare the cached numbers of a 12-layer attention model of width $768$ at $t = 4096$ with the state of the 24-block
+SSM network of @exr-ssm-state-size, and give both in bytes at two bytes per number.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Attention: $12 \times 2 \times 4096 \times 768 = 75\,497\,472$ numbers, about $151$ MB. SSM: $589\,824$ numbers, about
+$1.2$ MB, whatever the context. The ratio is $128$ at this context and doubles with every doubling of $t$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #23, #33: builds both models from configurations and prints the key-value cache bytes at 4096 tokens
+and the recurrent-state bytes from their architecture summaries.
+:::
+::::
+:::
+
+Grouped-query attention shares keys and values among heads and shrinks the cache. The seventh exercise asks how far this
+goes against the fixed state of an SSM.
+
+::: {#exr-ssm-gqa-crossover}
+#### Where the cache overtakes the state
+
+With $h_{\text{kv}}$ key-value heads out of $h$, an attention layer caches $2t\,d\,h_{\text{kv}}/h$ numbers. For $d = 768$, find
+the position $t$ at which one such layer caches as much as the two SSM blocks that replace it in @exr-ssm-state-size
+($2 \times 24\,576$ numbers), for $h_{\text{kv}}/h = 1$ and $1/4$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$2t \times 768 \times h_{\text{kv}}/h = 49\,152$ gives $t = 32$ for $h_{\text{kv}}/h = 1$ and $t = 128$ for $1/4$. Sharing
+keys and values divides the cache by a constant; beyond a few hundred tokens the cache is larger than the state whatever the
+sharing.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #23, #25, #33: builds an attention model with four times fewer key-value heads and an SSM model
+from configurations and prints their cache and state bytes at $t = 32, 128, 512$.
+:::
+::::
+:::
+
+The totals of the theorem come from sums over positions. The eighth exercise derives them and the position at which one
+step of attention starts to cost more than one step of the SSM.
+
+::: {#exr-ssm-crossover-position}
+#### The position where attention becomes dearer
+
+Using the counts of @thm-ssm-convolutional-view, find the smallest $t$ at which one attention step of width $d$ costs
+more multiplications than one step of an SSM with $2d$ channels and $d_{\text{state}} = 16$, for $d = 768$. Prove that the
+ratio of the totals over $n$ positions is $(n+1)/(2(3d_{\text{state}} + 1))$, whatever $d$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+One attention step costs $2t \times 768 = 1536t$ and one SSM step $1536 \times 49 = 75\,264$, so attention is dearer from
+$t = 50$ on. The totals are $n(n+1)d$ and $n \cdot 2d(3d_{\text{state}} + 1)$, whose ratio is $(n+1)/(2(3d_{\text{state}} +
+1)) = (n+1)/98$: about $21$ for $n = 2048$, as in @exm-ssm-sequence-cost.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #33: prints the per-token FLOP counts of an attention layer and of an SSM block from the architecture
+summaries at positions $16, 64, 2048$.
+:::
+::::
+:::
+
+The kernel of a stable model decays geometrically, so an LTI SSM forgets at a fixed rate. The ninth exercise proves the
+bound and computes the rates at Mamba's initial steps.
+
+::: {#exr-ssm-kernel-decay}
+#### The kernel decays geometrically
+
+For a diagonal $\bar{\mathbf A}$ with $\max_j|\bar a_j| = \rho$, prove that $|\kappa_k| \leq \rho^k\sum_j|C_j\bar B_j|$. For the
+leaky integrator under the zero-order hold, find after how many tokens $\kappa_k$ has halved for $\Delta = 0.001$ and
+$\Delta = 0.1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$|\kappa_k| = |\sum_jC_j\bar B_j\bar a_j^k| \leq \sum_j|C_j\bar B_j||\bar a_j|^k \leq \rho^k\sum_j|C_j\bar B_j|$. For the leaky
+integrator $\kappa_k = (1 - e^{-\Delta})e^{-k\Delta}$ halves when $k = \ln 2/\Delta$: $693$ tokens for $\Delta = 0.001$ and $6.9$
+for $\Delta = 0.1$. Whatever the input, the weight of a token falls at the same rate.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: prints the kernel of a leaky-integrator layer at $\Delta = 0.001$ and $0.1$ and the first index at
+which it falls below half its first value.
+:::
+::::
+:::
+
+S4 computes the kernel through its generating function, evaluated at roots of unity. The last exercise proves the
+closed form of the generating function, from which S4's algorithm starts.
+
+::: {#exr-ssm-generating-function}
+#### The generating function of the kernel
+
+Prove that for $|z| < 1/\rho(\bar{\mathbf A})$, where $\rho$ is the spectral radius, $\sum_{k \geq 0}\kappa_kz^k = \mathbf
+C(\mathbf I - z\bar{\mathbf A})^{-1}\bar{\mathbf B}$, and that the truncation to $k < n$ is $\mathbf C(\mathbf I - z^n\bar{\mathbf
+A}^n)(\mathbf I - z\bar{\mathbf A})^{-1}\bar{\mathbf B}$ for every $z$ with $1/z$ not an eigenvalue of $\bar{\mathbf A}$. Why is the
+truncated form convenient at the $n$-th roots of unity? [@guEfficientlyModelingLong2021, Sec. 3.3, Algorithm 1]
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$(\mathbf I - z\bar{\mathbf A})\sum_{k=0}^{n-1}z^k\bar{\mathbf A}^k = \mathbf I - z^n\bar{\mathbf A}^n$ (the sum telescopes). If $1/z$ is
+not an eigenvalue, $\mathbf I - z\bar{\mathbf A}$ is invertible and commutes with $\bar{\mathbf A}$, so $\sum_{k<n}z^k\bar{\mathbf A}^k =
+(\mathbf I - z^n\bar{\mathbf A}^n)(\mathbf I - z\bar{\mathbf A})^{-1}$; multiplying by $\mathbf C$ and $\bar{\mathbf B}$ gives the
+truncation. If $|z|\rho < 1$, Gelfand's formula gives $\lVert z^n\bar{\mathbf A}^n\rVert \to 0$, and the limit $n \to \infty$ gives
+the full series. At an $n$-th root of unity $z^n = 1$, so the truncation is $\tilde{\mathbf C}(\mathbf I - z\bar{\mathbf A})^{-1}\bar{\mathbf
+B}$ with the fixed row $\tilde{\mathbf C} = \mathbf C(\mathbf I - \bar{\mathbf A}^n)$: one resolvent per root of unity, after which the
+inverse FFT of these $n$ values returns $\kappa_0, \dots, \kappa_{n-1}$. This is S4's "truncated generating function".
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check for a three-state model and $n = 16$: evaluates the truncated generating function at the
+sixteen roots of unity, inverts the discrete Fourier transform and prints the largest difference from the layer's kernel.
+:::
+::::
+:::
+::::
+
+## Selective state-space models
+
+A time-invariant model weighs a token by its distance alone. Mamba's argument is that this is the weakness of LTI models:
+their "constant dynamics ... cannot let them select the correct information from their context", for instance to skip
+filler tokens whose number varies [@guMambaLinearTimeSequence2023, Sec. 3.1]. The remedy is to let the step $\Delta$ and
+the matrices $\mathbf B$ and $\mathbf C$ be functions of the current token, "making several parameters $\Delta$,
+$\mathbf B$, $\mathbf C$ functions of the input" (ibid., Sec. 3.2, Algorithm 2). The definition below writes Mamba's
+selection mechanism in the notation of this section, for one SSM of $d$ channels.
+
+:::: {.statement-box}
+::: {#def-ssm-selective-ssm}
+#### Selective state-space model
+
+Let $\operatorname{softplus}(z) = \log(1 + e^z)$, applied entrywise to vectors. A **selective state-space model** of
+width $d$ and state dimension $d_{\text{state}}$ has, for each channel $c = 1, \dots, d$, a diagonal matrix $\mathbf A_c
+\in \mathbb R^{d_{\text{state}} \times d_{\text{state}}}$ with negative diagonal, a feedthrough $\mathbf D_c \in \mathbb R$ and a
+bias $p_c \in \mathbb R$, and three projections $\mathbf W_\Delta \in \mathbb R^{d \times d}$ and $\mathbf W_B, \mathbf W_C \in
+\mathbb R^{d_{\text{state}} \times d}$ shared by the channels. It maps $\mathbf u_1, \dots, \mathbf u_n \in \mathbb R^d$ to
+$\mathbf y_1, \dots, \mathbf y_n \in \mathbb R^d$ as follows. At each position $t$, the **selection** computes from $\mathbf u_t$
+$$
+\boldsymbol\Delta_t = \operatorname{softplus}(\mathbf p + \mathbf W_\Delta\mathbf u_t) \in \mathbb R^d, \qquad
+\mathbf B_t = \mathbf W_B\mathbf u_t \in \mathbb R^{d_{\text{state}}}, \qquad \mathbf C_t = (\mathbf W_C\mathbf u_t)^\top \in
+\mathbb R^{1 \times d_{\text{state}}},
+$$ {#eq-ssm-selection}
+and each channel discretises with its own step $\Delta_{t,c}$ by the zero-order hold @eq-ssm-zoh and runs the recurrence
+$$
+\bar{\mathbf A}_{t,c} = e^{\Delta_{t,c}\mathbf A_c}, \quad \bar{\mathbf B}_{t,c} = (\Delta_{t,c}\mathbf A_c)^{-1}\left(e^{\Delta_{t,c}
+\mathbf A_c} - \mathbf I\right)\Delta_{t,c}\mathbf B_t, \quad \mathbf h_{t,c} = \bar{\mathbf A}_{t,c}\mathbf h_{t-1,c} + \bar{\mathbf
+B}_{t,c}u_{t,c}, \quad y_{t,c} = \mathbf C_t\mathbf h_{t,c} + \mathbf D_cu_{t,c},
+$$ {#eq-ssm-selective}
+with $\mathbf h_{0,c} = \mathbf 0 \in \mathbb R^{d_{\text{state}}}$.
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example places the definition next to S4. Mamba presents the two side by side, as Algorithms 1 and 2, and the
+difference is only where $\Delta$, $\mathbf B$ and $\mathbf C$ come from.
+
+::: {#exm-ssm-s4-vs-s6}
+#### From S4 to the selective model
+
+In S4 (Mamba's Algorithm 1), $\Delta$, $\mathbf B$ and $\mathbf C$ are parameters with shapes $(d)$ and $(d, d_{\text{state}})$;
+in the selective model (Algorithm 2) they are computed from the input and gain a length dimension, $(n, d)$ and $(n,
+d_{\text{state}})$ per sequence [@guMambaLinearTimeSequence2023, Sec. 3.2]. Replacing the three functions of $\mathbf u_t$ in
+@eq-ssm-selection by constants gives back an SSM layer of @def-ssm-linear-state-space-model, discretised by the zero-order
+hold. Mamba calls the selective model S6: S4 "with a selection mechanism and computed with a scan" (ibid., Remark 3.1).
+:::
+
+With one state and $\mathbf A = -1$, the step becomes a gate between the old state and the new input. The numbers show how
+the selection turns a scalar computed from the token into the weight of that token.
+
+::: {#exm-ssm-gate-values}
+#### The step as a gate in numbers
+
+With $d_{\text{state}} = 1$, $\mathbf A_c = -1$ and $\mathbf B_t = 1$, the zero-order hold gives $\bar{\mathbf A}_{t,c} =
+e^{-\Delta_{t,c}}$ and $\bar{\mathbf B}_{t,c} = 1 - e^{-\Delta_{t,c}}$. If $\Delta_{t,c} = \operatorname{softplus}(z)$ then
+$e^{-\Delta_{t,c}} = 1/(1 + e^z)$, so $h_{t,c} = (1 - g)h_{t-1,c} + g\,u_{t,c}$ with $g = 1 - 1/(1 + e^z) = \sigma(z)$, the
+logistic sigmoid. For $z = -2, 0, 3$ the gate is $g = 0.119, 0.5, 0.953$. This is Mamba's Theorem 1
+[@guMambaLinearTimeSequence2023, Sec. 3.5.1]; an exercise below proves it.
+:::
+
+A token that should not enter the state, such as a filler word, needs a small step. The limit of the zero-order hold
+makes the state pass through unchanged.
+
+::: {#exm-ssm-ignore-token}
+#### Ignoring a token
+
+If the selection makes $\Delta_{t,c}$ close to $0$, then $\bar{\mathbf A}_{t,c} \approx \mathbf I$ and $\bar{\mathbf B}_{t,c} \approx
+\mathbf 0$ (by @exr-ssm-step-limits), so $\mathbf h_{t,c} \approx \mathbf h_{t-1,c}$. Mamba's example is "language fillers such as
+'um'" [@guMambaLinearTimeSequence2023, Sec. 3.5.2]. An LTI model cannot do this: its weights depend on distances, so a filler
+shifts every later weight.
+:::
+
+The opposite limit erases the state. Mamba uses it to separate documents packed into one training sequence, which an LTI
+model would let "bleed" into each other.
+
+::: {#exm-ssm-reset-state}
+#### Resetting the state
+
+If $\Delta_{t,c}$ is large, $\bar{\mathbf A}_{t,c} \approx \mathbf 0$ and $\mathbf h_{t,c} \approx -\mathbf A_c^{-1}\mathbf B_tu_{t,c}$,
+which does not depend on $\mathbf h_{t-1,c}$: the past is forgotten at position $t$. A separator token with a large step thus
+plays the part that an attention mask plays between packed documents [@guMambaLinearTimeSequence2023, Sec. 3.5.2, "Boundary
+Resetting"].
+:::
+
+The softplus keeps the step positive and the bias sets its typical size. Mamba initialises the bias so that the initial
+steps lie in a fixed range, which takes the inverse of the softplus.
+
+::: {#exm-ssm-softplus}
+#### Softplus and the initial steps
+
+$\operatorname{softplus}(-5) = 0.0067$, $\operatorname{softplus}(0) = \ln 2 = 0.693$, $\operatorname{softplus}(5) = 5.0067$:
+nearly $e^z$ for very negative $z$ and nearly $z$ for large $z$. Mamba initialises $p_c$ to
+$\operatorname{softplus}^{-1}$ of a value drawn uniformly in $[0.001, 0.1]$ [@guMambaLinearTimeSequence2023, Sec. 3.6], that is
+$p_c = \ln(e^{\Delta} - 1)$, between $-6.91$ and $-2.25$.
+:::
+
+The selective model has a state per position and channel. Counting what the parameters of the recurrence would occupy
+if stored for a whole sequence shows why Mamba avoids storing them.
+
+::: {#exm-ssm-materialised-size}
+#### The size of the discretised parameters
+
+$\bar{\mathbf A}_{t,c}$ and $\bar{\mathbf B}_{t,c}$ have $d_{\text{state}}$ entries each for every $(t, c)$: $2nd\,d_{\text{state}}$
+numbers per sequence, against $nd$ for the input and the output. For $n = 2048$, $d = 1536$, $d_{\text{state}} = 16$ this is
+$1.0 \times 10^8$ numbers, $32$ times the input. Mamba's kernel therefore computes them in fast on-chip memory and never
+writes them out [@guMambaLinearTimeSequence2023, Sec. 3.3.2].
+:::
+
+The selective copying task asks the model to remember the content tokens of a sequence and skip the noise between them.
+With one state and gates of $0$ and $1$ the mechanism can be followed exactly.
+
+::: {#exm-ssm-selective-copy}
+#### Keeping the last content token
+
+Let a sequence alternate content and noise tokens, and suppose the selection gives the gate $g = 1$ on content tokens and
+$g = 0$ on noise (the limits of @exm-ssm-gate-values). Then $h_t = h_{t-1}$ on noise and $h_t = u_t$ on content, so $h_n$ is the
+last content token, wherever it sits. A convolution would need the distance to that token, which varies; this is
+Mamba's point about the selective copying task [@guMambaLinearTimeSequence2023, Sec. 3.1, Figure 2]. Keeping several tokens
+takes a larger state, which is the role of $d_{\text{state}}$.
+:::
+
+Unrolling @eq-ssm-selective as in part 1 of @thm-ssm-convolutional-view gives products of the step-dependent matrices.
+For three tokens the weights form a lower-triangular matrix that is no longer constant along diagonals.
+
+::: {#exm-ssm-time-varying-weights}
+#### The weights of a selective channel
+
+For one channel with $\mathbf D_c = 0$ and $n = 3$, write $\bar{\mathbf A}_t$, $\bar{\mathbf B}_t$ for $\bar{\mathbf A}_{t,c}$, $\bar{\mathbf
+B}_{t,c}$:
+$$
+\begin{pmatrix} y_1 \\ y_2 \\ y_3\end{pmatrix} = \begin{pmatrix}
+\mathbf C_1\bar{\mathbf B}_1 & 0 & 0 \\
+\mathbf C_2\bar{\mathbf A}_2\bar{\mathbf B}_1 & \mathbf C_2\bar{\mathbf B}_2 & 0 \\
+\mathbf C_3\bar{\mathbf A}_3\bar{\mathbf A}_2\bar{\mathbf B}_1 & \mathbf C_3\bar{\mathbf A}_3\bar{\mathbf B}_2 & \mathbf C_3\bar{\mathbf B}_3
+\end{pmatrix}\begin{pmatrix} u_1 \\ u_2 \\ u_3\end{pmatrix}.
+$$
+The diagonal entries differ from each other, so the matrix is not Toeplitz, and every entry depends on the input itself
+through $\Delta$, $\mathbf B$ and $\mathbf C$.
+:::
+
+The selection adds few parameters. Mamba's block puts almost all of them in its input and output projections, and the
+count below uses its expansion factor $2$ and an assumed rank $48$ for $\mathbf W_\Delta$.
+
+::: {#exm-ssm-mamba-block-parameters}
+#### Parameters of a Mamba block
+
+Mamba's block of width $d$ expands to $2d$ channels and has $3 \cdot 2 \cdot d^2 = 6d^2$ parameters in its projections
+[@guMambaLinearTimeSequence2023, Sec. 3.4]: $3\,538\,944$ for $d = 768$. Its selective SSM has $1536$ channels; with
+$d_{\text{state}} = 16$ and $\mathbf W_\Delta$ of rank $48$ written as a product of $1536 \times 48$ and $48 \times 1536$ factors,
+it adds $\mathbf A$ ($24\,576$), $\mathbf W_B$ and $\mathbf W_C$ ($24\,576$ each), $\mathbf W_\Delta$ ($147\,456$), $\mathbf p$
+and $\mathbf D$ ($1536$ each): $224\,256$, about $6\%$ of the projections. Mamba notes that a low-rank $\mathbf W_\Delta$ "uses a
+negligible number of parameters compared to the main Linear projections" (ibid., Sec. 3.6).
+:::
+
+The last example counts the work of one token in recurrent mode. The selection adds the computation of $\Delta$, $\mathbf B$
+and $\mathbf C$ and of the discretisation, but the count stays independent of the position, as for an LTI model.
+
+::: {#exm-ssm-selective-step-cost}
+#### One selective step
+
+For one token: $\mathbf W_B\mathbf u_t$ and $\mathbf W_C\mathbf u_t$ take $2d\,d_{\text{state}}$ multiplications, a
+$\mathbf W_\Delta$ of rank $48$ takes $2 \times 48\,d$, the discretisation $d\,d_{\text{state}}$ exponentials and about $3d\,d_{\text{state}}$
+multiplications, and the update and output $3d\,d_{\text{state}} + d$ as in part 2 of @thm-ssm-convolutional-view. For $d =
+1536$ and $d_{\text{state}} = 16$ this is about $3.7 \times 10^5$ operations, with $d\,d_{\text{state}} = 24\,576$
+numbers of state, the same at every position.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise runs the definition for two tokens on one channel. The step is the same at both positions, so the
+computation is short.
+
+::: {#exr-ssm-selective-two-steps}
+#### Two selective steps by hand
+
+One channel, $d_{\text{state}} = 1$, $\mathbf A_c = -1$, $\mathbf B_t = \mathbf C_t = 1$, $\mathbf D_c = 0$, and the selection gives
+$\Delta_{1} = \Delta_{2} = \operatorname{softplus}(0)$. Compute $y_1, y_2$ for $u = (1, 1)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\Delta = \ln 2$, so $\bar{\mathbf A} = e^{-\ln 2} = 0.5$ and $\bar{\mathbf B} = 1 - 0.5 = 0.5$. Then $h_1 = 0.5$, $h_2 = 0.25 + 0.5 =
+0.75$, and $y = (0.5, 0.75)$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: builds a one-channel selective layer whose selection returns these values and prints its outputs
+on the sequence $(1, 1)$.
+:::
+::::
+:::
+
+The gate of @exm-ssm-gate-values was stated with numbers. The second exercise proves Mamba's Theorem 1, which says that
+the gated recurrence of classical RNNs is a selective SSM.
+
+::: {#exr-ssm-gating-theorem}
+#### Mamba's Theorem 1
+
+With $d_{\text{state}} = 1$, $\mathbf A_c = -1$, $\mathbf B_t = 1$ and $\Delta_{t,c} = \operatorname{softplus}(z_t)$ for a scalar
+$z_t$ computed linearly from $\mathbf u_t$, prove that @eq-ssm-selective is $h_{t,c} = (1 - g_t)h_{t-1,c} + g_tu_{t,c}$ with $g_t =
+\sigma(z_t)$ [@guMambaLinearTimeSequence2023, Sec. 3.5.1, Theorem 1, and App. C].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$e^{-\operatorname{softplus}(z)} = 1/(1 + e^{z})$, so $\bar{\mathbf A}_{t,c} = 1/(1 + e^{z_t}) = 1 - \sigma(z_t)$, since $\sigma(z) =
+e^z/(1 + e^z)$. The zero-order hold with $\mathbf A = -1$, $\mathbf B = 1$ gives $\bar{\mathbf B}_{t,c} = (-\Delta)^{-1}(e^{-\Delta}
+- 1)\Delta = 1 - e^{-\Delta} = 1 - \bar{\mathbf A}_{t,c} = \sigma(z_t)$. Substituting in $h_{t,c} = \bar{\mathbf A}_{t,c}h_{t-1,c} +
+\bar{\mathbf B}_{t,c}u_{t,c}$ gives the claim with $g_t = \sigma(z_t)$. Mamba's proof folds the bias $p_c$ into the linear map,
+as here.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check on random inputs: runs a one-state selective layer with $\mathbf A = -1$, $\mathbf B = 1$ and
+prints the largest difference from the gated recurrence with $g_t = \sigma(z_t)$.
+:::
+::::
+:::
+
+The selection may produce any step, so stability cannot rely on a choice of $\Delta$. The third exercise shows that the
+discrete transition is a contraction for every input.
+
+::: {#exr-ssm-selective-stable}
+#### Stability for every input
+
+Prove that every entry of $\bar{\mathbf A}_{t,c}$ lies in $(0, 1)$, whatever $\mathbf u_t$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\operatorname{softplus}(z) = \log(1 + e^z) > \log 1 = 0$, so $\Delta_{t,c} > 0$. The diagonal entries $\lambda_j$ of $\mathbf A_c$
+are negative, so the diagonal entries $e^{\Delta_{t,c}\lambda_j}$ of $\bar{\mathbf A}_{t,c}$ satisfy $0 < e^{\Delta_{t,c}\lambda_j}
+< 1$. This is part 3 of @thm-ssm-discretisation made uniform in the input; it is why the definition takes the diagonal of
+$\mathbf A_c$ negative and the step through a softplus.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: runs a selective layer on random inputs and prints the smallest and largest entries of the
+discretised $\bar{\mathbf A}$ that it computes.
+:::
+::::
+:::
+
+A bounded input should give a bounded state, whatever the sequence length and the steps. The fourth exercise proves a
+bound that does not depend on $\Delta$.
+
+::: {#exr-ssm-selective-bounded}
+#### A bound on the state
+
+Let $\lambda_j < 0$ be the $j$-th diagonal entry of $\mathbf A_c$, and suppose $|B_{t,j}u_{t,c}| \leq M$ for all $t$. Prove that
+$|h_{t,c,j}| \leq M/|\lambda_j|$ for all $t$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Write $a = e^{\Delta_{t,c}\lambda_j} \in (0, 1)$. By @eq-ssm-zoh for a diagonal matrix, $\bar B_{t,c,j} = (a - 1)B_{t,j}/\lambda_j
+= (1 - a)B_{t,j}/|\lambda_j|$. So $h_{t,c,j} = a\,h_{t-1,c,j} + (1 - a)B_{t,j}u_{t,c}/|\lambda_j|$, a convex combination of
+$h_{t-1,c,j}$ and a number of modulus at most $M/|\lambda_j|$. By induction from $h_{0,c,j} = 0$, $|h_{t,c,j}| \leq
+aM/|\lambda_j| + (1 - a)M/|\lambda_j| = M/|\lambda_j|$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: runs a selective layer on $10^4$ random tokens with bounded inputs and prints the largest state
+entry next to the bound.
+:::
+::::
+:::
+
+Mamba describes linear attention as a degenerate linear SSM. The fifth exercise makes this precise: with no decay, a
+selective channel is causal attention without the softmax, with $\mathbf C_t$ as query and $\mathbf B_s$ as key.
+
+::: {#exr-ssm-linear-attention}
+#### Selective SSMs and linear attention
+
+Allow $\mathbf A_c = \mathbf 0$ in @eq-ssm-selective, with the zero-order hold read as its limit $\bar{\mathbf A} = \mathbf I$,
+$\bar{\mathbf B} = \Delta\mathbf B$ (@exm-ssm-discretise-integrator). Prove that $y_{t,c} = \sum_{s \leq t}(\mathbf C_t\mathbf
+B_s)\,\Delta_{s,c}u_{s,c} + \mathbf D_cu_{t,c}$, and compare with @def-sup-scaled-dot-product-attention
+[@guMambaLinearTimeSequence2023, Sec. 2].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The recurrence is $\mathbf h_{t,c} = \mathbf h_{t-1,c} + \Delta_{t,c}\mathbf B_tu_{t,c}$, so $\mathbf h_{t,c} = \sum_{s \leq
+t}\Delta_{s,c}\mathbf B_su_{s,c}$ and $y_{t,c} = \mathbf C_t\mathbf h_{t,c} + \mathbf D_cu_{t,c}$ is the formula. With the query
+$\mathbf q_t = \mathbf C_t^\top$, the keys $\mathbf k_s = \mathbf B_s$ and the values $v_s = \Delta_{s,c}u_{s,c}$, this is $\sum_{s
+\leq t}(\mathbf q_t^\top\mathbf k_s)v_s$: causal attention with the scores used as weights directly, without scaling or softmax.
+The state $\mathbf h_{t,c}$ is the running sum of $\mathbf k_sv_s$, which is why this form of attention has a state of fixed
+size; a negative $\mathbf A_c$ adds a decay to that sum.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check on a random sequence: runs a selective layer with $\mathbf A = \mathbf 0$ and prints the largest
+difference from the score-weighted sum computed from its $\mathbf B_t$ and $\mathbf C_t$.
+:::
+::::
+:::
+
+Mamba's hardware-aware kernel exists because the discretised parameters do not fit comfortably in memory. The sixth
+exercise counts them for a training batch.
+
+::: {#exr-ssm-materialised-bytes}
+#### Materialising the scan inputs
+
+For a batch of $8$ sequences of $n = 2048$ tokens, $d = 1536$ channels and $d_{\text{state}} = 16$, compute the bytes of
+$\bar{\mathbf A}$ (or of $\bar{\mathbf B}u$) at two bytes per number, and of the input $\mathbf u$. What factor separates them?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$8 \times 2048 \times 1536 \times 16 \times 2 = 805\,306\,368$ bytes (about $805$ MB) for one of the two tensors, per layer,
+against $8 \times 2048 \times 1536 \times 2 = 50\,331\,648$ bytes ($50$ MB) for the input. The factor is $d_{\text{state}} = 16$,
+the factor by which Mamba says its fused kernel reduces memory traffic [@guMambaLinearTimeSequence2023, App. D].
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #33: prints the activation memory per layer that the architecture summary of a Mamba-style model
+reports for this batch.
+:::
+::::
+:::
+
+The softplus is a bijection from $\mathbb R$ to $(0, \infty)$. The seventh exercise inverts it, which is how a step range
+is turned into a bias range at initialisation.
+
+::: {#exr-ssm-inverse-softplus}
+#### Inverting the softplus
+
+Prove that $\operatorname{softplus}$ is a strictly increasing bijection $\mathbb R \to (0, \infty)$ with inverse $\Delta
+\mapsto \ln(e^\Delta - 1)$, and compute the biases for $\Delta = 0.001, 0.01, 0.1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\operatorname{softplus}'(z) = e^z/(1 + e^z) = \sigma(z) > 0$, $\operatorname{softplus}(z) \to 0$ as $z \to -\infty$ and $\to
+\infty$ as $z \to \infty$, so it is a strictly increasing continuous bijection onto $(0, \infty)$. Solving $\log(1 + e^z) =
+\Delta$ gives $e^z = e^\Delta - 1$, positive for $\Delta > 0$, so $z = \ln(e^\Delta - 1)$. The biases are $-6.9073$, $-4.6002$
+and $-2.2522$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: initialises a Mamba-style layer with steps in $[0.001, 0.1]$ and prints the range of its biases and
+of the softplus of those biases.
+:::
+::::
+:::
+
+With varying steps, the memory of a channel is measured in accumulated step rather than in tokens. The eighth exercise
+proves this, extending @exr-ssm-kernel-decay to the selective case.
+
+::: {#exr-ssm-accumulated-step}
+#### Memory in accumulated step
+
+For one channel with $d_{\text{state}} = 1$, $\mathbf A_c = -1$, prove that the weight of $u_{s,c}$ in $h_{t,c}$ is
+$(1 - e^{-\Delta_{s,c}})\exp\left(-\sum_{r=s+1}^t\Delta_{r,c}\right)B_s$. When does an input survive many tokens?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Unrolling as in part 1 of @thm-ssm-convolutional-view, $h_{t,c} = \sum_{s \leq t}\left(\prod_{r=s+1}^t\bar{\mathbf
+A}_{r,c}\right)\bar{\mathbf B}_{s,c}u_{s,c}$ (the induction is the same, with $\bar{\mathbf A}_{t,c}$ in place of $\bar{\mathbf A}$).
+Here $\prod_r e^{-\Delta_{r,c}} = \exp(-\sum_r\Delta_{r,c})$ and $\bar{\mathbf B}_{s,c} = (1 - e^{-\Delta_{s,c}})B_s$. The input
+survives as long as the steps after it add up to little: many tokens with small steps cost almost nothing, a few with large
+steps erase it. In a continuous reading, $\sum_r\Delta_{r,c}$ is the time elapsed, and the selection decides how much time
+each token takes.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: runs a one-state selective layer on a random sequence and prints the weight of the first token in
+the last state, measured by perturbing it, next to the formula.
+:::
+::::
+:::
+
+Mamba makes $\Delta$ selective but not $\mathbf A$, arguing that $\mathbf A$ acts only through $\Delta\mathbf A$. The ninth
+exercise proves the exact symmetry behind this remark.
+
+::: {#exr-ssm-step-scaling}
+#### A symmetry of the zero-order hold
+
+Prove that for every $\gamma > 0$, the zero-order hold gives the same $(\bar{\mathbf A}, \bar{\mathbf B})$ for $(\Delta, \mathbf A,
+\mathbf B)$ and for $(\Delta/\gamma, \gamma\mathbf A, \gamma\mathbf B)$. What does this say about selecting $\mathbf A$ in addition
+to $\Delta$ when $d_{\text{state}} = 1$? [@guMambaLinearTimeSequence2023, Sec. 3.5.2, "Interpretation of $\mathbf A$"]
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$(\Delta/\gamma)(\gamma\mathbf A) = \Delta\mathbf A$, so $\bar{\mathbf A} = e^{\Delta\mathbf A}$ is unchanged, and by
+@exr-ssm-zoh-series, $\bar{\mathbf B} = \sum_k(\Delta\mathbf A)^k/(k+1)!\cdot\Delta\mathbf B$ depends only on $\Delta\mathbf A$ and $\Delta
+\mathbf B = (\Delta/\gamma)(\gamma\mathbf B)$. With one state, an input-dependent $\mathbf A_t = \gamma_t\mathbf A$ is therefore the
+same as the step $\gamma_t\Delta_t$ together with the input matrix $\mathbf B_t/\gamma_t$, both of which are already selective: a
+selective $\mathbf A$ adds nothing that a selective $\Delta$ and $\mathbf B$ cannot do. With $d_{\text{state}} > 1$, a selective
+$\mathbf A$ could rescale the coordinates differently, which one step per channel cannot; Mamba leaves this out "for
+simplicity" and expects similar performance.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check with $\gamma = 3$: discretises two one-state layers with $(\Delta, \mathbf A, \mathbf B)$ and
+$(\Delta/3, 3\mathbf A, 3\mathbf B)$ and prints their $\bar{\mathbf A}$ and $\bar{\mathbf B}$.
+:::
+::::
+:::
+
+The last exercise states precisely what the selection costs. A selective model still treats every position alike, so it
+commutes with shifts; it is the linearity of the map that is lost, and with it every convolutional form.
+
+::: {#exr-ssm-not-a-convolution}
+#### Shift-equivariant but not linear
+
+Prove that a selective SSM commutes with the shift $(\mathbf u_1, \dots, \mathbf u_n) \mapsto (\mathbf 0, \mathbf u_1, \dots,
+\mathbf u_{n-1})$: the outputs are shifted the same way. Then show, with $d = d_{\text{state}} = 1$, $\mathbf A = -1$,
+$\mathbf W_B = \mathbf W_C = 1$, $\mathbf W_\Delta = 0$, $\mathbf D = 0$, that $\mathbf u \mapsto \mathbf y$ is not linear, and
+conclude that no kernel $\boldsymbol\kappa$ gives $y_t = \sum_{s \leq t}\kappa_{t-s}u_s$ for all inputs.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $\mathbf u'$ be the shifted input. At $t = 1$, $\mathbf u'_1 = \mathbf 0$ gives $\mathbf B'_1 = \mathbf W_B\mathbf 0 = \mathbf 0$, so
+$\bar{\mathbf B}'_{1,c} = \mathbf 0$ and $\mathbf h'_{1,c} = \bar{\mathbf A}'_{1,c}\mathbf 0 = \mathbf 0$, and $y'_{1,c} = 0$. For $t \geq
+2$, $\mathbf u'_t = \mathbf u_{t-1}$, so the selection computes the same $\Delta$, $\mathbf B$, $\mathbf C$ as at position $t - 1$,
+and the recurrence starts from the same state $\mathbf 0$; by induction $\mathbf h'_{t,c} = \mathbf h_{t-1,c}$ and $y'_{t,c} =
+y_{t-1,c}$. For the second part, $n = 1$ suffices: $\Delta = \operatorname{softplus}(p)$ is a constant, $\mathbf B_1 = \mathbf C_1 =
+u_1$, so $h_1 = (1 - e^{-\Delta})u_1\cdot u_1$ and $y_1 = \mathbf C_1h_1 = (1 - e^{-\Delta})u_1^3$. Doubling $u_1$ multiplies $y_1$ by
+$8$, so the map is not linear. Every map $u \mapsto \boldsymbol\kappa * u$ is linear, so no kernel represents the selective
+model. This is the precise sense of Mamba's remark that selection "loses the equivalence to convolutions"
+[@guMambaLinearTimeSequence2023, Sec. 3.2].
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: runs this one-channel selective layer on $u_1 = 1$ and $u_1 = 2$ and prints the ratio of the outputs,
+then checks the shift property on a random sequence.
+:::
+::::
+:::
+::::
+
+## The selective scan
+
+Without a kernel, the selective model seems condemned to its recurrence, one token after another. Mamba observes that the
+recurrence "can still be parallelized with a work-efficient parallel scan algorithm", because it is linear in the state
+[@guMambaLinearTimeSequence2023, Sec. 3.3.2]; Murphy points to the same device for Kalman smoothing, which a "parallel prefix
+scan operator" brings to $O(\log T)$ steps [@murphy2023probabilistic, Sec. 8.2.3.4]. The key is that one step of a linear
+recurrence is an affine map of the state, affine maps compose into affine maps, and composition is associative. The
+theorem makes this precise and proves that $\lceil\log_2 n\rceil$ rounds of independent operations compute all the states.
+
+:::: {.statement-box}
+::: {#thm-ssm-associative-scan}
+#### Linear recurrences are associative scans
+
+On pairs $e = (\mathbf M, \mathbf b)$ with $\mathbf M \in \mathbb R^{d_{\text{state}} \times d_{\text{state}}}$ and $\mathbf b \in
+\mathbb R^{d_{\text{state}}}$, define
+$$
+(\mathbf M, \mathbf b) \bullet (\mathbf M', \mathbf b') = (\mathbf M'\mathbf M, \mathbf M'\mathbf b + \mathbf b').
+$$ {#eq-ssm-scan-operator}
+
+1. The operation $\bullet$ is associative, with identity $(\mathbf I, \mathbf 0)$.
+2. Let $\mathbf h_t = \mathbf M_t\mathbf h_{t-1} + \mathbf b_t$ for $t = 1, \dots, n$, put $e_t = (\mathbf M_t, \mathbf b_t)$ and
+   $(\mathbf P_t, \mathbf q_t) = e_1 \bullet e_2 \bullet \dots \bullet e_t$. Then $\mathbf h_t = \mathbf P_t\mathbf h_0 + \mathbf q_t$.
+3. For any associative operation $\bullet$ and elements $e_1, \dots, e_n$, set $x_t^{(0)} = e_t$ and, for $r = 1, 2, \dots$,
+   $x_t^{(r)} = x_{t - 2^{r-1}}^{(r-1)} \bullet x_t^{(r-1)}$ if $t > 2^{r-1}$ and $x_t^{(r)} = x_t^{(r-1)}$ otherwise. After
+   $R = \lceil\log_2 n\rceil$ rounds, $x_t^{(R)} = e_1 \bullet \dots \bullet e_t$ for every $t$. Round $r$ consists of $n -
+   2^{r-1}$ applications of $\bullet$ that do not depend on each other, $nR - 2^R + 1$ in all.
+4. For a channel of a selective SSM, with $\mathbf M_t = \bar{\mathbf A}_{t,c}$ and $\mathbf b_t = \bar{\mathbf B}_{t,c}u_{t,c}$, the
+   states $\mathbf h_{1,c}, \dots, \mathbf h_{n,c}$ are the second components of the prefixes, and since $\bar{\mathbf A}_{t,c}$ is
+   diagonal each application of $\bullet$ costs $3d_{\text{state}}$ arithmetic operations.
+:::
+
+::::
+
+For part 1, compute both bracketings of three pairs. On the one hand,
+$$
+\big((\mathbf M, \mathbf b) \bullet (\mathbf M', \mathbf b')\big) \bullet (\mathbf M'', \mathbf b'') = (\mathbf M'\mathbf M, \mathbf M'\mathbf b
++ \mathbf b') \bullet (\mathbf M'', \mathbf b'') = (\mathbf M''\mathbf M'\mathbf M, \mathbf M''\mathbf M'\mathbf b + \mathbf M''\mathbf b' +
+\mathbf b'').
+$$
+On the other,
+$$
+(\mathbf M, \mathbf b) \bullet \big((\mathbf M', \mathbf b') \bullet (\mathbf M'', \mathbf b'')\big) = (\mathbf M, \mathbf b) \bullet (\mathbf
+M''\mathbf M', \mathbf M''\mathbf b' + \mathbf b'') = (\mathbf M''\mathbf M'\mathbf M, \mathbf M''\mathbf M'\mathbf b + \mathbf M''\mathbf b'
++ \mathbf b''),
+$$
+using the associativity of the matrix product. The two agree. Also $(\mathbf I, \mathbf 0) \bullet (\mathbf M, \mathbf b) = (\mathbf
+M, \mathbf M\mathbf 0 + \mathbf b)$ and $(\mathbf M, \mathbf b) \bullet (\mathbf I, \mathbf 0) = (\mathbf M, \mathbf b)$. (The pair
+$(\mathbf M, \mathbf b)$ stands for the affine map $\mathbf x \mapsto \mathbf M\mathbf x + \mathbf b$, and $e \bullet e'$ for "first
+$e$, then $e'$", which explains the identities.) By associativity, the product $e_1 \bullet \dots \bullet e_t$ needs no
+brackets.
+
+For part 2, induct on $t$. For $t = 1$, $(\mathbf P_1, \mathbf q_1) = (\mathbf M_1, \mathbf b_1)$ and $\mathbf h_1 = \mathbf M_1\mathbf h_0
++ \mathbf b_1$. If $\mathbf h_{t-1} = \mathbf P_{t-1}\mathbf h_0 + \mathbf q_{t-1}$, then $(\mathbf P_t, \mathbf q_t) = (\mathbf P_{t-1},
+\mathbf q_{t-1}) \bullet (\mathbf M_t, \mathbf b_t) = (\mathbf M_t\mathbf P_{t-1}, \mathbf M_t\mathbf q_{t-1} + \mathbf b_t)$, and
+$\mathbf h_t = \mathbf M_t(\mathbf P_{t-1}\mathbf h_0 + \mathbf q_{t-1}) + \mathbf b_t = \mathbf P_t\mathbf h_0 + \mathbf q_t$.
+
+For part 3, write $e_{[i, t]} = e_i \bullet \dots \bullet e_t$ and prove by induction on $r$ that $x_t^{(r)} = e_{[\max(1, t
+- 2^r + 1),\, t]}$. For $r = 0$ this is $e_{[t, t]} = e_t$. Assume it for $r - 1$. If $t \leq 2^{r-1}$, then $x_t^{(r)} =
+x_t^{(r-1)} = e_{[1, t]}$, and $\max(1, t - 2^r + 1) = 1$. If $t > 2^{r-1}$, the hypothesis gives $x_t^{(r-1)} = e_{[t -
+2^{r-1} + 1,\, t]}$ (the maximum is the second term since $t - 2^{r-1} + 1 \geq 2$) and $x_{t-2^{r-1}}^{(r-1)} = e_{[\max(1,
+t - 2^r + 1),\, t - 2^{r-1}]}$. The two ranges are adjacent, so by associativity their product is $e_{[\max(1, t - 2^r +
+1),\, t]}$. After $R$ rounds $2^R \geq n \geq t$, so $\max(1, t - 2^R + 1) = 1$. In round $r$ each new value uses only values
+of round $r - 1$, so the applications are independent, and there is one for each $t$ with $2^{r-1} < t \leq n$, that is
+$n - 2^{r-1}$ (positive, since $2^{r-1} \leq 2^{R-1} < n$). Summing, $\sum_{r=1}^R(n - 2^{r-1}) = nR - (2^R - 1)$.
+
+For part 4, part 2 with $\mathbf h_0 = \mathbf 0$ gives $\mathbf h_{t,c} = \mathbf q_t$. With $\mathbf M, \mathbf M'$ diagonal,
+$\mathbf M'\mathbf M$ is the entrywise product ($d_{\text{state}}$ multiplications), and so is $\mathbf M'\mathbf b$, followed by
+$d_{\text{state}}$ additions; products of diagonal matrices stay diagonal, so this holds in every round. $\square$
+
+The scheme of part 3 is the one usually credited to Hillis and Steele; it does about $n\log_2 n$ operations, against $n -
+1$ for the sequential recurrence. The work-efficient scan of Blelloch, which Mamba cites, does $O(n)$ operations in about
+$2\log_2 n$ rounds [@guMambaLinearTimeSequence2023, Sec. 3.3.2]; an exercise below proves a simpler work-efficient variant.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example checks part 2 on two steps of a scalar recurrence. Writing out the product shows the composed affine map
+explicitly.
+
+::: {#exm-ssm-scan-two-steps}
+#### Two steps
+
+For scalars, $e_1 \bullet e_2 = (a_1, b_1) \bullet (a_2, b_2) = (a_2a_1, a_2b_1 + b_2)$, and indeed $h_2 = a_2(a_1h_0 + b_1)
++ b_2 = a_2a_1h_0 + (a_2b_1 + b_2)$. The first component accumulates the decay, the second the inputs already decayed.
+:::
+
+With every transition equal to $1$, the operation forgets its first component. What remains is ordinary addition, and the
+scan becomes the prefix sum.
+
+::: {#exm-ssm-scan-prefix-sum}
+#### Prefix sums
+
+If $\mathbf M_t = \mathbf I$ for all $t$, then $(\mathbf I, \mathbf b) \bullet (\mathbf I, \mathbf b') = (\mathbf I, \mathbf b + \mathbf b')$,
+and the prefixes are $(\mathbf I, \mathbf b_1 + \dots + \mathbf b_t)$: the scan computes running sums, the state of the pure
+integrator of @exm-ssm-pure-integrator. The parallel prefix sum is the classical special case of part 3.
+:::
+
+With all inputs zero, only the first component moves. The scan then computes running products, the accumulated decay that
+appeared in @exr-ssm-accumulated-step.
+
+::: {#exm-ssm-scan-prefix-product}
+#### Prefix products
+
+If $\mathbf b_t = \mathbf 0$, the prefixes are $(\mathbf M_t\cdots\mathbf M_1, \mathbf 0)$. For a selective channel with one state
+and $\mathbf A = -1$, the first components are $\exp(-\Delta_1 - \dots - \Delta_t)$, the factor by which the initial state has
+decayed after $t$ tokens.
+:::
+
+The rounds of part 3 can be drawn. The figure follows eight elements through three rounds and shows which earlier value
+each position combines with.
+
+::: {#exm-ssm-scan-eight}
+#### Eight elements in three rounds
+
+For $n = 8$, $R = 3$. Round 1 forms $e_{[t-1, t]}$ for $t \geq 2$ ($7$ applications), round 2 combines values two apart
+($6$), round 3 values four apart ($4$): $17 = 8 \times 3 - 8 + 1$ applications in all, against $7$ for the sequential loop,
+but only $3$ rounds instead of $7$.
+
+![The prefix scan of eight elements: in round $r$ every position $t > 2^{r-1}$ combines its value with the value held
+$2^{r-1}$ positions earlier (red arrows). A box labelled $i{:}t$ holds $e_i \bullet \dots \bullet e_t$, and green boxes
+hold complete prefixes.](figures/ssm-scan.svg){#fig-ssm-scan width=85%}
+:::
+
+The fifth example runs the rounds on numbers. The recurrence is the one of @exm-ssm-views-by-hand extended by one token,
+so the result can be compared with the earlier computation.
+
+::: {#exm-ssm-scan-numbers}
+#### The scan on four numbers
+
+Let $a_t = 0.5$ and $b = (1, 2, 3, 4)$, so $e_t = (0.5, b_t)$. Round 1: $x_2 = (0.25, 0.5 + 2) = (0.25, 2.5)$, $x_3 = (0.25,
+1 + 3) = (0.25, 4)$, $x_4 = (0.25, 1.5 + 4) = (0.25, 5.5)$. Round 2: $x_3 = x_1 \bullet x_3 = (0.125, 0.25 + 4) = (0.125, 4.25)$
+and $x_4 = x_2 \bullet x_4 = (0.0625, 0.625 + 5.5) = (0.0625, 6.125)$. The second components $1, 2.5, 4.25, 6.125$ are the states
+from $\mathbf h_0 = 0$, as the sequential recurrence gives.
+:::
+
+The operation is associative but not commutative. Swapping two elements changes the result, so a scan must keep the order
+of the sequence, unlike a sum.
+
+::: {#exm-ssm-scan-noncommutative}
+#### Order matters
+
+$(2, 1) \bullet (3, 1) = (6, 3 + 1) = (6, 4)$, but $(3, 1) \bullet (2, 1) = (6, 2 + 1) = (6, 3)$. Applying $x \mapsto 2x + 1$
+then $x \mapsto 3x + 1$ is not the same as the other order. Part 3 only ever combines a range with the range immediately to
+its right, in that order, which is why it needs associativity and nothing more.
+:::
+
+Nothing in parts 1 to 3 needs diagonal matrices. Counting the cost of one application with a dense $\mathbf M$ shows why
+selective SSMs use diagonal ones.
+
+::: {#exm-ssm-scan-dense-cost}
+#### Dense transitions are expensive
+
+With dense $d_{\text{state}} \times d_{\text{state}}$ matrices, $\mathbf M'\mathbf M$ costs $d_{\text{state}}^3$ multiplications,
+$4096$ for $d_{\text{state}} = 16$, against $3 \times 16 = 48$ operations in the diagonal case. The sequential recurrence never
+multiplies two transition matrices, only a matrix by a vector ($d_{\text{state}}^2$); the scan does, so it pays off only when
+products of transitions are cheap, as for diagonal matrices.
+:::
+
+Part 3 trades work for depth. For the sequence lengths of a language model, the numbers show how few rounds are needed
+and how much extra work the simple scheme costs.
+
+::: {#exm-ssm-scan-depth-work}
+#### Depth and work at $n = 2048$
+
+$R = 11$ rounds instead of $2047$ sequential steps, and $2048 \times 11 - 2047 = 20\,481$ applications instead of $2047$,
+about ten times more. A GPU with thousands of parallel units completes each round in about the time of one application, which
+is why the depth matters more than the work, up to the point where the work fills the device.
+:::
+
+Long sequences do not fit in fast memory at once. Mamba splits them into chunks and continues the scan from chunk to chunk,
+and associativity says exactly what to carry across the boundary.
+
+::: {#exm-ssm-scan-chunks}
+#### Scanning in chunks
+
+Split $1, \dots, n$ into chunks. If $E = e_1 \bullet \dots \bullet e_m$ summarises the chunks before position $m + 1$, the
+prefixes of the next chunk are $E \bullet (e_{m+1} \bullet \dots \bullet e_t)$: scan the chunk on its own, then combine each
+local prefix with $E$. For the second components with $\mathbf h_0 = \mathbf 0$ this is $\mathbf h_t = \mathbf P_{[m+1, t]}\mathbf
+h_m + \mathbf q_{[m+1, t]}$, so only the state $\mathbf h_m$ needs to be carried: "as long as we have the intermediate scan states,
+we can continue the scan with the next chunk" [@guMambaLinearTimeSequence2023, App. D].
+:::
+
+The last example runs a whole selective channel through the scan, with gates that keep, read and reset the state. It
+combines the selection of @exm-ssm-gate-values with parts 2 and 3.
+
+::: {#exm-ssm-scan-gated}
+#### A gated channel through the scan
+
+Take the gated recurrence $h_t = (1 - g_t)h_{t-1} + g_tu_t$ with $u = (4, 7, 2, 6)$ and $g = (0.5, 0, 1, 0.5)$ (the values $0$
+and $1$ as limits of the gate). Then $e_t = (1 - g_t, g_tu_t)$: $e = ((0.5, 2), (1, 0), (0, 2), (0.5, 3))$. Round 1: $x_2 = (0.5,
+2)$, $x_3 = (0, 2)$, $x_4 = (0, 1 + 3) = (0, 4)$. Round 2: $x_3 = x_1 \bullet x_3 = (0, 2)$, $x_4 = x_2 \bullet x_4 = (0, 4)$.
+The states are $2, 2, 2, 4$: the second token was ignored, the third reset the state (its first component $0$ makes every
+later state independent of $h_0$ and of earlier tokens), and the fourth was averaged in.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise checks associativity on numbers. It is a direct use of @eq-ssm-scan-operator.
+
+::: {#exr-ssm-scan-associativity-check}
+#### Associativity on numbers
+
+Compute both bracketings of $(2, 1) \bullet (3, -1) \bullet (0.5, 4)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(2, 1) \bullet (3, -1) = (6, 3 - 1) = (6, 2)$, then $(6, 2) \bullet (0.5, 4) = (3, 1 + 4) = (3, 5)$. Also $(3, -1) \bullet (0.5,
+4) = (1.5, -0.5 + 4) = (1.5, 3.5)$, then $(2, 1) \bullet (1.5, 3.5) = (3, 1.5 + 3.5) = (3, 5)$. Both give $(3, 5)$: the map $x
+\mapsto 3x + 5$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: calls the scan combine function of the SSM layer on these pairs in both orders and prints the
+results.
+:::
+::::
+:::
+
+Part 2 includes a non-zero initial state, which matters when a sequence is continued. The second exercise computes the
+prefixes by hand and applies them to two initial states.
+
+::: {#exr-ssm-scan-initial-state}
+#### A non-zero initial state
+
+For $e_1 = (0.5, 1)$, $e_2 = (0.8, 0)$, $e_3 = (0.5, 2)$, compute $(\mathbf P_t, \mathbf q_t)$ for $t = 1, 2, 3$ and the states
+for $h_0 = 0$ and $h_0 = 10$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(\mathbf P_1, \mathbf q_1) = (0.5, 1)$; $(\mathbf P_2, \mathbf q_2) = (0.4, 0.8)$; $(\mathbf P_3, \mathbf q_3) = (0.2, 0.4 + 2) = (0.2,
+2.4)$. For $h_0 = 0$: $h = (1, 0.8, 2.4)$. For $h_0 = 10$: $h = (6, 4.8, 4.4)$, which the recurrence confirms: $0.5 \cdot 10 + 1
+= 6$, $0.8 \cdot 6 = 4.8$, $0.5 \cdot 4.8 + 2 = 4.4$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: runs a one-state layer with these transitions from the states $0$ and $10$ in scan mode and in
+recurrent mode and prints both.
+:::
+::::
+:::
+
+The pairs with invertible $\mathbf M$ form a group under $\bullet$. The third exercise finds the inverse, which lets one
+recover the composition over a range from two prefixes.
+
+::: {#exr-ssm-scan-inverse}
+#### Inverses and ranges
+
+Prove that $(\mathbf M, \mathbf b)$ with $\mathbf M$ invertible has the inverse $(\mathbf M^{-1}, -\mathbf M^{-1}\mathbf b)$ for
+$\bullet$, and that $e_{[i, t]} = (e_{[1, i-1]})^{-1} \bullet e_{[1, t]}$ when the transitions are invertible. Why is this
+unattractive numerically for a selective SSM?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$(\mathbf M, \mathbf b) \bullet (\mathbf M^{-1}, -\mathbf M^{-1}\mathbf b) = (\mathbf M^{-1}\mathbf M, \mathbf M^{-1}\mathbf b - \mathbf
+M^{-1}\mathbf b) = (\mathbf I, \mathbf 0)$, and $(\mathbf M^{-1}, -\mathbf M^{-1}\mathbf b) \bullet (\mathbf M, \mathbf b) = (\mathbf M\mathbf
+M^{-1}, -\mathbf M\mathbf M^{-1}\mathbf b + \mathbf b) = (\mathbf I, \mathbf 0)$. Since $e_{[1, t]} = e_{[1, i-1]} \bullet e_{[i, t]}$
+by associativity, multiplying on the left by the inverse of $e_{[1, i-1]}$ gives the formula. For a selective SSM the entries
+of $\mathbf P_{i-1}$ are products $\exp(-\sum\Delta\,|\lambda|)$ that underflow to $0$ after a long or reset-heavy prefix, so the
+inverse multiplies by huge or infinite numbers; chunked scans as in @exm-ssm-scan-chunks avoid inverses altogether.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: runs a selective layer on $2048$ random tokens and prints the smallest entry of its accumulated
+decay, showing the underflow.
+:::
+::::
+:::
+
+The count of applications in part 3 was stated for $R = \lceil\log_2 n\rceil$. The fourth exercise checks it for a length
+that is not a power of two, round by round.
+
+::: {#exr-ssm-scan-count}
+#### Counting the rounds
+
+For $n = 6$, list the positions updated in each round of part 3 and check the total $nR - 2^R + 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$R = \lceil\log_2 6\rceil = 3$. Round 1 updates $t = 2, \dots, 6$ ($5$), round 2 $t = 3, \dots, 6$ ($4$), round 3 $t = 5, 6$
+($2$): $11$ in all, and $6 \times 3 - 8 + 1 = 11$. After round 2, positions $1$ to $4$ already hold complete prefixes; round 3
+completes $5$ and $6$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: runs the layer's parallel scan on six elements with a counting combine function and prints the
+number of calls per round.
+:::
+::::
+:::
+
+Training needs gradients, and the gradient of a linear recurrence is a linear recurrence run backwards. The fifth
+exercise proves this, so the backward pass can use the same scan.
+
+::: {#exr-ssm-scan-backward}
+#### The backward pass is a reverse scan
+
+Let $\mathbf h_t = \mathbf M_t\mathbf h_{t-1} + \mathbf b_t$ and let a loss $L$ depend on $\mathbf h_1, \dots, \mathbf h_n$ directly
+through the partial gradients $\mathbf g_t = \partial L/\partial\mathbf h_t$ (holding the other states fixed). Prove that the total
+gradients $\bar{\mathbf g}_t = dL/d\mathbf h_t$ satisfy $\bar{\mathbf g}_n = \mathbf g_n$ and $\bar{\mathbf g}_t = \mathbf g_t + \mathbf
+M_{t+1}^\top\bar{\mathbf g}_{t+1}$, and that $dL/d\mathbf b_t = \bar{\mathbf g}_t$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mathbf h_t$ affects $L$ directly and through $\mathbf h_{t+1} = \mathbf M_{t+1}\mathbf h_t + \mathbf b_{t+1}$, and through
+nothing else; $\mathbf h_n$ only directly. By the chain rule, $\bar{\mathbf g}_t = \mathbf g_t + (\partial\mathbf h_{t+1}/\partial\mathbf
+h_t)^\top\bar{\mathbf g}_{t+1} = \mathbf g_t + \mathbf M_{t+1}^\top\bar{\mathbf g}_{t+1}$. This is a linear recurrence in reverse order,
+$\bar{\mathbf g}_t = \mathbf M_{t+1}^\top\bar{\mathbf g}_{t+1} + \mathbf g_t$, so @thm-ssm-associative-scan applies to it with the
+pairs $(\mathbf M_{t+1}^\top, \mathbf g_t)$ taken from $t = n$ down. Finally $\mathbf b_t$ enters only $\mathbf h_t$, with
+$\partial\mathbf h_t/\partial\mathbf b_t = \mathbf I$, so $dL/d\mathbf b_t = \bar{\mathbf g}_t$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33, #25: trains a tiny SSM model for one step and prints the gradient of its scan inputs computed by
+automatic differentiation next to the reverse recurrence.
+:::
+::::
+:::
+
+The scan relies on the recurrence being affine in the state. The sixth exercise shows that a recurrent network with a
+$\tanh$ inside the recurrence (@def-sup-recurrent-network) has no such finite description of its compositions.
+
+::: {#exr-ssm-scan-nonlinear}
+#### Why a tanh recurrence does not scan
+
+Let $\mathcal G = \{x \mapsto \tanh(cx + d) : c, d \in \mathbb R\}$. Prove that for $a \neq 0$ and every $b$, the composition $f(x) =
+\tanh(a\tanh(x) + b)$ is not in $\mathcal G$. Conclude that the compositions of steps of a scalar $\tanh$ recurrence cannot be
+represented by pairs $(c, d)$ combined by an associative rule.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+As $x \to \infty$, $f(x) \to \tanh(a + b)$, which lies strictly inside $(-1, 1)$. A member $\tanh(cx + d)$ of $\mathcal G$ tends to
+$\pm1$ if $c \neq 0$, so $f$ could only be a constant member, $c = 0$. But $f$ is not constant: $f'(0) = a(1 - \tanh^2 b) \neq 0$.
+So $f \notin \mathcal G$. A rule $(c, d) \bullet (c', d')$ representing composition would have to return the parameters of the
+composition inside $\mathcal G$, which do not exist; the composed map needs ever more parameters as steps accumulate. Mamba's
+recurrence is linear in the state, which is what keeps the family closed under composition.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: check on a grid: fits $\tanh(cx + d)$ to $\tanh(0.8\tanh(x) + 0.3)$ by least squares and prints the
+remaining error, which stays far from zero.
+:::
+::::
+:::
+
+Mamba's induction-heads experiment reaches sequences of about a million tokens. The seventh exercise computes the depth
+of the scan there and the work of part 3.
+
+::: {#exr-ssm-scan-million}
+#### A million tokens
+
+For $n = 2^{20}$, compute the number of rounds and the number of applications of part 3, and the ratio of the latter to
+the $n - 1$ of the sequential loop [@guMambaLinearTimeSequence2023, Sec. 4.1.2, Table 2, and Table 11].
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$R = 20$. Applications: $2^{20} \times 20 - 2^{20} + 1 = 19 \times 2^{20} + 1 = 19\,922\,945$, against $1\,048\,575$ sequentially, a
+ratio of $19$. Twenty rounds replace a million sequential steps, at the price of nineteen times the work.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: runs the layer's parallel scan on $2^{20}$ scalar elements and prints the number of rounds and the
+largest difference from the sequential recurrence.
+:::
+::::
+:::
+
+The output of a selective channel can be written without the recurrence. The eighth exercise proves the unrolled formula
+and checks that the scan computes it.
+
+::: {#exr-ssm-selective-unrolled}
+#### The unrolled selective output
+
+Prove that a channel of @eq-ssm-selective has $y_{t,c} = \sum_{s=1}^t\mathbf C_t\left(\prod_{r=s+1}^t\bar{\mathbf A}_{r,c}\right)
+\bar{\mathbf B}_{s,c}u_{s,c} + \mathbf D_cu_{t,c}$, where the product is ordered with the largest index on the left, and that this is
+$\mathbf C_t\mathbf q_t + \mathbf D_cu_{t,c}$ with $\mathbf q_t$ from part 2 of @thm-ssm-associative-scan.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By induction, $\mathbf h_{t,c} = \sum_{s \leq t}\left(\prod_{r=s+1}^t\bar{\mathbf A}_{r,c}\right)\bar{\mathbf B}_{s,c}u_{s,c}$: true for
+$t = 0$ (empty sum), and $\bar{\mathbf A}_{t,c}\mathbf h_{t-1,c} + \bar{\mathbf B}_{t,c}u_{t,c}$ multiplies each product by $\bar{\mathbf
+A}_{t,c}$ on the left and adds the term $s = t$ with the empty product $\mathbf I$. Multiply by $\mathbf C_t$ and add $\mathbf
+D_cu_{t,c}$. By part 2 with $\mathbf h_0 = \mathbf 0$, $\mathbf h_{t,c} = \mathbf q_t$. When the parameters are constant, the product
+is $\bar{\mathbf A}^{t-s}$ and the formula becomes part 1 of @thm-ssm-convolutional-view.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: runs a selective layer on a random sequence in scan mode and prints the largest difference from
+the unrolled double sum built from its $\bar{\mathbf A}_t$, $\bar{\mathbf B}_t$ and $\mathbf C_t$.
+:::
+::::
+:::
+
+The scan of part 3 does about $\log_2 n$ times the sequential work. The ninth exercise proves that splitting the sequence
+into chunks, as GPU kernels do, brings the work back to $O(n)$ while keeping the depth small.
+
+::: {#exr-ssm-scan-chunked-work}
+#### A work-efficient chunked scan
+
+Split $n = pk$ elements into $p$ chunks of $k$. (i) Each chunk computes its local prefixes sequentially; (ii) the $p$ chunk
+totals are scanned by part 3; (iii) each element combines the scanned total of the previous chunks with its local prefix.
+Prove that this computes all prefixes, with at most $2n + p\lceil\log_2 p\rceil$ applications and at most $2k +
+\lceil\log_2 p\rceil$ rounds of independent applications.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Correctness: for $t$ in chunk $j$ (positions $(j-1)k + 1$ to $jk$), step (ii) gives $E_{j-1} = e_{[1, (j-1)k]}$ and step (i) gives
+$e_{[(j-1)k + 1, t]}$, and by associativity $E_{j-1} \bullet e_{[(j-1)k+1, t]} = e_{[1, t]}$ (for $j = 1$ the local prefix is already
+complete). Work: step (i) takes $k - 1$ applications per chunk, at most $n$; step (ii) at most $p\lceil\log_2 p\rceil$ by part 3;
+step (iii) at most one per element, $n$. Depth: the chunks run in parallel, so step (i) takes $k - 1$ rounds, step (ii)
+$\lceil\log_2 p\rceil$, and step (iii) at most $k$ rounds even if one processor serves each chunk. With $p \approx n/\log_2 n$
+chunks the work is $O(n)$ and the depth $O(\log n)$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #33: runs the layer's chunked scan on $2048$ elements with $16$ chunks and prints the number of
+applications and the largest difference from the sequential recurrence.
+:::
+::::
+:::
+
+The last exercise puts the section together for one layer and one sequence. It compares the selective SSM computed by a
+scan with causal attention, for two lengths.
+
+::: {#exr-ssm-layer-comparison}
+#### A selective layer against attention
+
+A selective SSM with $1536$ channels and $d_{\text{state}} = 16$ is computed by the chunked scan, with about $3d_{\text{state}}$
+operations per channel and token for the scan inputs, $2 \times 3d_{\text{state}}$ for the scan and $d_{\text{state}}$ for the
+output. Compare its total with the $n(n+1)d$ multiplications of attention of width $d = 768$ (@thm-ssm-convolutional-view) for
+$n = 2048$ and $n = 32\,768$, ignoring projections, and say which grows faster.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The SSM costs about $(3 + 6 + 1)d_{\text{state}} = 160$ operations per channel and token, $1536 \times 160 = 245\,760$ per token:
+$5.0 \times 10^8$ for $n = 2048$ and $8.1 \times 10^9$ for $n = 32\,768$. Attention costs $3.2 \times 10^9$ and $8.2 \times 10^{11}$.
+The ratio grows from about $6$ to about $100$: linear against quadratic in $n$. The scan's depth, $O(\log n)$ with the chunked
+scheme, is what keeps the linear cost usable for training on parallel hardware, where the recurrence alone would take $n$
+sequential steps.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22, #33: prints the per-sequence FLOP counts of a Mamba-style block and an attention layer from their
+architecture summaries at 2048 and 32768 tokens.
+:::
+::::
+:::
+::::

@@ -1,0 +1,9 @@
+---
+pagetitle: "Evaluation"
+---
+
+# Evaluation {#sec-evaluation}
+
+This chapter is in preparation.
+
+<!-- Planned: metrics for generated text, benchmarks and contamination, LLM-as-judge, calibration and the limits of evaluation. Sections, sources and blocking scikit-ai issues: openspec/coverage/fundamentals-of-ai.md -->

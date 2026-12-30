@@ -1,0 +1,2923 @@
+---
+pagetitle: "The residual stream and normalisation"
+---
+
+# The residual stream and normalisation {#sec-residual-stream-and-normalisation}
+
+The transformer block of @sec-sup-transformers adds the output of each sublayer to its input and normalises the sum, in
+the order of the original encoder: "add, then norm". Almost every large language model trained since has kept the
+additions and moved the normalisation, and many have replaced both the normalisation and the feed-forward layer by
+cheaper or better-performing variants. This section explains these three changes and the mathematics behind them.
+
+The first unit defines layer normalisation and its simplification, RMS normalisation, and proves what each one
+forgets: the scale of its input for both, the mean for layer normalisation only. The second unit defines the
+**residual stream**, the sequence of vectors $\mathbf h_t^{(0)}, \mathbf h_t^{(1)}, \dots, \mathbf h_t^{(D)}$ to which
+every sublayer adds its output, and the two placements of the normalisation, post-norm and pre-norm. It then proves,
+following Xiong et al., that at initialisation the residual stream of a pre-norm model grows linearly with depth while
+a post-norm model keeps it constant, and that this growth divides the gradient reaching the last layers by the square
+root of the depth. The third unit defines the gated feed-forward layers (GLU, SwiGLU) and proves that a hidden width
+of $8d/3$ gives them the same number of parameters as the usual feed-forward layer of width $4d$.
+
+Throughout, vectors are columns, $d$ is the width of the residual stream, $d_{\text{ff}}$ the width of the feed-forward
+layer and $D$ the number of blocks, as on the notation page. A token at position $t$ is carried through the network by
+$\mathbf h_t^{(l)} \in \mathbb R^d$, the residual-stream vector after block $l$; the embedding is $\mathbf h_t^{(0)}$.
+
+For more on this topic, see @bishop2024deeplearning [Secs. 7.4.3, 9.5 and 12.1.7], @raschkaBuildLargeLanguage2025
+[Secs. 4.2-4.5], @murphy2023probabilistic [Secs. 16.2.4-16.2.5], @xiongLayerNormalizationTransformer2020,
+@zhangRootMeanSquare2019 and @shazeerGLUVariantsImprove2020.
+
+## Layer normalisation and RMS normalisation
+
+A normalisation layer rescales each token's vector by statistics computed from that vector alone, across its $d$
+coordinates. Bishop introduces layer normalisation as the per-example counterpart of batch normalisation: the mean and
+variance are taken "across the hidden-unit values for each data point separately", so the same function is used in
+training and at inference [@bishop2024deeplearning, Sec. 7.4.3, Eqs. 7.58-7.60]. Zhang and Sennrich observed that the
+subtraction of the mean can be dropped, keeping only the division by the root mean square, and called the result RMS
+normalisation [@zhangRootMeanSquare2019, Sec. 4, Eq. 4]. Both are defined below with the statistics they use; the
+proposition that follows says exactly what each one forgets.
+
+:::: {.statement-box}
+::: {#def-res-normalisation}
+#### Layer normalisation and RMS normalisation
+
+For $\mathbf x \in \mathbb R^d$ let $\mathbf 1 = (1, \dots, 1)^\top$,
+$$\mu(\mathbf x) = \frac1d \mathbf 1^\top \mathbf x, \qquad \sigma^2(\mathbf x) = \frac1d \|\mathbf x - \mu(\mathbf
+x)\mathbf 1\|_2^2, \qquad \operatorname{rms}(\mathbf x) = \sqrt{\frac1d \|\mathbf x\|_2^2},$$
+the mean, the variance and the root mean square of the coordinates of $\mathbf x$, and let $\mathbf P = \mathbf I -
+\frac1d \mathbf 1 \mathbf 1^\top$ be the orthogonal projection onto the hyperplane $\mathbf 1^\perp$, so that
+$\mathbf P\mathbf x = \mathbf x - \mu(\mathbf x)\mathbf 1$. Let $\varepsilon \geq 0$ be a small constant and
+$\mathbf g, \mathbf b \in \mathbb R^d$ learned vectors, the **gain** and the **bias**.
+
+1. **Layer normalisation** is the map
+   $$\mathrm{LN}(\mathbf x) = \mathbf g \odot \frac{\mathbf x - \mu(\mathbf x)\mathbf 1}{\sqrt{\sigma^2(\mathbf x) +
+   \varepsilon}} + \mathbf b.$$ {#eq-res-layer-norm}
+2. **RMS normalisation** is the map
+   $$\mathrm{RMSNorm}(\mathbf x) = \mathbf g \odot \frac{\mathbf x}{\sqrt{\operatorname{rms}^2(\mathbf x) +
+   \varepsilon}}.$$ {#eq-res-rms-norm}
+
+Their **standard forms** $\mathrm{LN}_0$ and $\mathrm{RMS}_0$ have $\mathbf g = \mathbf 1$, $\mathbf b = \mathbf 0$ and
+$\varepsilon = 0$: $\mathrm{LN}_0(\mathbf x) = \mathbf P\mathbf x / \sigma(\mathbf x)$, defined when $\mathbf x \notin
+\operatorname{span}\{\mathbf 1\}$, and $\mathrm{RMS}_0(\mathbf x) = \mathbf x / \operatorname{rms}(\mathbf x)$, defined
+when $\mathbf x \neq \mathbf 0$. In a transformer each normalisation is applied to each position's vector separately.
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example applies both standard forms to one small vector. It shows the two outputs side by side, so that the
+effect of the centring step can be seen in the numbers before any theory.
+
+::: {#exm-res-normalisation-numbers}
+#### Both normalisations of one vector
+
+Let $\mathbf x = (1, 2, 3, 4)^\top$, so $d = 4$. Its mean is $\mu = 2.5$, its centred vector $\mathbf P\mathbf x = (-1.5,
+-0.5, 0.5, 1.5)^\top$ and its variance $\sigma^2 = (2.25 + 0.25 + 0.25 + 2.25)/4 = 1.25$, so
+$$\mathrm{LN}_0(\mathbf x) = (-1.342, -0.447, 0.447, 1.342)^\top.$$
+Its mean square is $(1 + 4 + 9 + 16)/4 = 7.5$, so $\operatorname{rms}(\mathbf x) = 2.739$ and
+$$\mathrm{RMS}_0(\mathbf x) = (0.365, 0.730, 1.095, 1.461)^\top.$$
+The first output has mean $0$ and variance $1$; the second keeps the signs and ratios of $\mathbf x$ and has mean
+square $1$.
+:::
+
+The second example shows when the two maps coincide. Zhang and Sennrich note that RMS normalisation "is exactly equal to
+LayerNorm" when the mean of the input is zero [@zhangRootMeanSquare2019, Sec. 4]; the reason is one line.
+
+::: {#exm-res-normalisation-zero-mean}
+#### Zero-mean inputs
+
+If $\mu(\mathbf x) = 0$ then $\mathbf P\mathbf x = \mathbf x$ and $\sigma^2(\mathbf x) = \frac1d\|\mathbf x\|_2^2 =
+\operatorname{rms}^2(\mathbf x)$, so $\mathrm{LN}(\mathbf x) - \mathbf b = \mathrm{RMSNorm}(\mathbf x)$ for every gain
+and every $\varepsilon$. For $\mathbf x = (2, 0, 0, -2)^\top$ both standard forms give $(\sqrt2, 0, 0, -\sqrt2)^\top$,
+since $\sigma^2 = \operatorname{rms}^2 = 8/4 = 2$.
+:::
+
+Constant vectors are the inputs at which layer normalisation has nothing left to normalise. The third example shows
+the role of $\varepsilon$ there and why RMS normalisation behaves differently on them.
+
+::: {#exm-res-normalisation-constant}
+#### A constant input
+
+For $\mathbf x = c\mathbf 1$ with $c \neq 0$, $\mathbf P\mathbf x = \mathbf 0$ and $\sigma^2(\mathbf x) = 0$. With
+$\varepsilon = 0$ layer normalisation is $0/0$, undefined; with $\varepsilon > 0$ it returns $\mathbf g \odot \mathbf 0 +
+\mathbf b = \mathbf b$, whatever $c$ is. RMS normalisation is defined: $\operatorname{rms}(c\mathbf 1) = |c|$, so
+$\mathrm{RMS}_0(c\mathbf 1) = \operatorname{sign}(c)\mathbf 1$. A constant vector carries one number, its value, and
+layer normalisation discards it completely.
+:::
+
+The smallest width at which the two maps can be drawn is $d = 2$. The fourth example describes their images there,
+which the figure shows for forty random inputs.
+
+::: {#exm-res-normalisation-two-dimensions}
+#### Width two
+
+For $d = 2$, $\mathrm{RMS}_0(\mathbf x) = \sqrt2\, \mathbf x / \|\mathbf x\|_2$ is the radial projection onto the circle
+of radius $\sqrt2$. Layer normalisation first projects onto the line $x_1 + x_2 = 0$, giving $\mathbf P\mathbf x =
+\frac{x_1 - x_2}{2}(1, -1)^\top$, and then rescales to norm $\sqrt2$: $\mathrm{LN}_0(\mathbf x) =
+\operatorname{sign}(x_1 - x_2)(1, -1)^\top$. Its image has two points, and it only records which coordinate is larger.
+
+![Forty random vectors of $\mathbb R^2$ and their images: RMS normalisation projects each onto the circle of radius
+$\sqrt2$, layer normalisation sends each to one of the two points $\pm(1, -1)$.](figures/res-normalisation-images.svg){#fig-res-normalisation-images width=90%}
+:::
+
+The constant $\varepsilon$ is added for numerical safety, but it changes the map for inputs of small scale. The fifth
+example measures how much on a vector whose variance is ten times smaller than $\varepsilon$.
+
+::: {#exm-res-normalisation-epsilon}
+#### The effect of $\varepsilon$
+
+Take $\mathbf x = (10^{-3}, -10^{-3})^\top$ and $\varepsilon = 10^{-5}$. Then $\mu = 0$ and $\sigma^2 = 10^{-6}$, so
+$\mathrm{LN}_0(\mathbf x) = (1, -1)^\top$ but, with $\mathbf g = \mathbf 1$, $\mathbf b = \mathbf 0$,
+$$\mathrm{LN}(\mathbf x) = \frac{\mathbf x}{\sqrt{10^{-6} + 10^{-5}}} = \sqrt{\frac{10^{-6}}{1.1 \times 10^{-5}}}\, (1,
+-1)^\top = (0.302, -0.302)^\top.$$
+The output norm is $30\%$ of $\sqrt d$. For inputs whose variance is large compared with $\varepsilon$ the difference
+is negligible, which is the usual regime.
+:::
+
+The gain and the bias are the only parameters of a normalisation layer. The sixth example counts them in a model whose
+configuration is public, SmolLM2-135M, which uses RMS normalisation without bias.
+
+::: {#exm-res-normalisation-smollm-count}
+#### Normalisation parameters of SmolLM2-135M
+
+SmolLM2-135M has width $d = 576$ and $D = 30$ blocks, and its weights hold one gain vector of size $576$ per
+normalisation: two per block (before attention and before the feed-forward layer) and one final normalisation, $61$ in
+all. They hold $61 \times 576 = 35\,136$ parameters, $0.026\%$ of the model's $134\,515\,008$. A layer-normalised
+model of the same shape would have twice as many, because each layer normalisation also has a bias.
+:::
+
+The GPT-2 model of Raschka's book uses layer normalisation with both gain and bias, which Raschka calls `scale` and
+`shift` [@raschkaBuildLargeLanguage2025, Sec. 4.2, Listing 4.2]. The seventh example counts them.
+
+::: {#exm-res-normalisation-gpt2-count}
+#### Normalisation parameters of GPT-2 small
+
+GPT-2 small has $D = 12$ blocks of width $d = 768$ [@raschkaBuildLargeLanguage2025, Sec. 4.1]. Each block has two layer
+normalisations and the model has a final one, $25$ in all, each with $2d = 1536$ parameters: $38\,400$ parameters. Raschka
+divides by $d$ rather than $d - 1$ in the variance, as in @eq-res-layer-norm, "to ensure compatibility with the GPT-2
+model's normalization layers" [@raschkaBuildLargeLanguage2025, Sec. 4.2].
+:::
+
+Murphy reads layer normalisation geometrically, as two projections followed by a rescaling
+[@murphy2023probabilistic, Sec. 16.2.5]. The eighth example writes this reading in the notation of the definition.
+
+::: {#exm-res-normalisation-geometry}
+#### Normalisation as projection onto a sphere
+
+Since $\sigma(\mathbf x) = \|\mathbf P\mathbf x\|_2/\sqrt d$,
+$$\mathrm{LN}_0(\mathbf x) = \sqrt d\, \frac{\mathbf P\mathbf x}{\|\mathbf P\mathbf x\|_2}, \qquad \mathrm{RMS}_0(\mathbf
+x) = \sqrt d\, \frac{\mathbf x}{\|\mathbf x\|_2}.$$
+RMS normalisation is the radial projection onto the sphere of radius $\sqrt d$. Layer normalisation projects onto the
+hyperplane $\mathbf 1^\perp$ first, then radially onto the sphere, so its outputs lie on the sphere of radius $\sqrt d$
+inside $\mathbf 1^\perp$, a sphere of dimension $d - 2$. For two outputs $\mathbf y, \mathbf y'$ of either map,
+$\|\mathbf y - \mathbf y'\|_2^2 = 2d - 2\mathbf y^\top\mathbf y'$, so inner products and distances carry the same
+information.
+:::
+
+A normalisation costs a few operations per coordinate, against the $O(d^2)$ of the matrix products around it. The
+ninth example counts the operations of @eq-res-layer-norm and @eq-res-rms-norm.
+
+::: {#exm-res-normalisation-cost}
+#### Operation counts
+
+Written as in the definition, layer normalisation needs, per token, $d$ additions for the mean, $d$ subtractions to
+centre, $d$ multiplications and $d$ additions for the variance, $d$ multiplications by $1/\sqrt{\sigma^2 + \varepsilon}$,
+$d$ by the gain and $d$ additions of the bias: $7d$ operations plus a constant number for the square root. RMS
+normalisation needs $d$ multiplications and $d$ additions for the mean square, $d$ multiplications by the reciprocal
+and $d$ by the gain: $4d$. It also needs one reduction over the coordinates instead of two. With $d = 768$ this is
+$5376$ against $3072$ operations, while one $d \times d$ matrix-vector product alone costs about $2d^2 = 1\,179\,648$.
+The savings of $7\%$ to $64\%$ in running time that Zhang and Sennrich measure therefore come from memory traffic and
+synchronisation rather than arithmetic [@zhangRootMeanSquare2019, Abstract and Sec. 6].
+:::
+
+The last example compares layer normalisation with batch normalisation, which normalises each hidden unit across the
+examples of a mini-batch [@bishop2024deeplearning, Sec. 7.4.2]. The comparison explains why only the per-token form is
+usable in a causal language model.
+
+::: {#exm-res-normalisation-causal}
+#### Why not batch normalisation
+
+Batch normalisation of a hidden unit uses the mean and variance of that unit over the mini-batch, which in a sequence
+model includes every position of every sequence. The normalised vector at position $t$ would then depend on the vectors
+at positions after $t$, which a model trained to predict token $t + 1$ from $x_{\le t}$ must not see, and on the other
+sequences of the batch. Both normalisations of the definition use only the coordinates of the vector at position $t$,
+so they keep the model causal and give the same output whatever the batch, during training and at inference
+[@bishop2024deeplearning, Sec. 7.4.3].
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise is a direct computation with the definition. It uses a vector whose centred form has a simple shape,
+so that every number can be checked by hand.
+
+::: {#exr-res-normalisation-compute}
+#### Computing both normalisations
+
+Compute $\mathrm{LN}_0(\mathbf x)$ and $\mathrm{RMS}_0(\mathbf x)$ for $\mathbf x = (3, 1, 1, 3)^\top$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The mean is $\mu = 2$, so $\mathbf P\mathbf x = (1, -1, -1, 1)^\top$ and $\sigma^2 = 1$: $\mathrm{LN}_0(\mathbf x) = (1,
+-1, -1, 1)^\top$. The mean square is $(9 + 1 + 1 + 9)/4 = 5$, so $\mathrm{RMS}_0(\mathbf x) = (3, 1, 1, 3)^\top/\sqrt5 =
+(1.342, 0.447, 0.447, 1.342)^\top$. Layer normalisation has removed the common offset $2$ and kept only the pattern
+$(+, -, -, +)$; RMS normalisation has kept the offset.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds the layer normalisation and the RMS normalisation of a tiny model configuration with unit
+gain, zero bias and $\varepsilon = 0$, and applies both to $(3, 1, 1, 3)$.
+:::
+::::
+:::
+
+The second exercise proves the two properties that the examples showed on numbers. Every later statement about norms
+in this section rests on them.
+
+::: {#exr-res-normalisation-moments}
+#### Mean, variance and norm of the outputs
+
+Show that $\mu(\mathrm{LN}_0(\mathbf x)) = 0$, $\sigma^2(\mathrm{LN}_0(\mathbf x)) = 1$ and
+$\|\mathrm{LN}_0(\mathbf x)\|_2 = \sqrt d$, and that $\operatorname{rms}(\mathrm{RMS}_0(\mathbf x)) = 1$ and
+$\|\mathrm{RMS}_0(\mathbf x)\|_2 = \sqrt d$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mathbf 1^\top\mathbf P = \mathbf 0^\top$, so $\mu(\mathbf P\mathbf x/\sigma) = 0$. Since this vector has mean zero, its
+variance is its mean square, $\frac1d\|\mathbf P\mathbf x\|_2^2/\sigma^2 = \sigma^2/\sigma^2 = 1$, by the definition of
+$\sigma^2$; its squared norm is $d$ times that, $d$. For RMS normalisation, $\operatorname{rms}$ is positively
+homogeneous, $\operatorname{rms}(\mathbf x/c) = \operatorname{rms}(\mathbf x)/c$ for $c > 0$, so
+$\operatorname{rms}(\mathbf x/\operatorname{rms}(\mathbf x)) = 1$ and the squared norm is $d \cdot 1^2 = d$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: checks on 1000 random vectors of width 576 that the outputs of both standard normalisations of a
+tiny model configuration have squared norm 576, and that the layer-normalised ones have mean zero.
+:::
+::::
+:::
+
+The third exercise shows that layer normalisation is RMS normalisation applied after centring. The identity reduces
+every statement about $\mathrm{LN}$ to one about $\mathrm{RMSNorm}$ and is used in the proof of the proposition.
+
+::: {#exr-res-normalisation-centring}
+#### Layer normalisation is centred RMS normalisation
+
+Show that $\mathrm{LN}(\mathbf x) = \mathrm{RMSNorm}(\mathbf P\mathbf x) + \mathbf b$ for every $\varepsilon \ge 0$, gain
+and bias, where both maps use the same $\mathbf g$ and $\varepsilon$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mathbf P\mathbf x$ has mean zero, so $\operatorname{rms}^2(\mathbf P\mathbf x) = \frac1d\|\mathbf P\mathbf x\|_2^2 =
+\frac1d\|\mathbf x - \mu(\mathbf x)\mathbf 1\|_2^2 = \sigma^2(\mathbf x)$. Substituting into @eq-res-rms-norm,
+$\mathrm{RMSNorm}(\mathbf P\mathbf x) = \mathbf g \odot \mathbf P\mathbf x/\sqrt{\sigma^2(\mathbf x) + \varepsilon}$,
+which is @eq-res-layer-norm without $\mathbf b$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: compares, on random vectors and with a random gain, the layer normalisation of a tiny model with
+its RMS normalisation applied to the centred vectors, and prints the largest difference.
+:::
+::::
+:::
+
+The fourth exercise counts normalisation parameters for a whole model, in general and for the two models of the
+examples. It shows that the choice between the two layers is not about parameter count.
+
+::: {#exr-res-normalisation-parameter-count}
+#### Parameters of the normalisations of a model
+
+A model has $D$ blocks with two normalisations each and a final normalisation. Give the number of normalisation
+parameters with layer normalisation and with RMS normalisation without bias, and evaluate both for $d = 576$, $D = 30$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+There are $2D + 1$ normalisations. Layer normalisation has a gain and a bias, $2d$ parameters, so $(2D + 1) \cdot 2d$;
+RMS normalisation without bias has $(2D + 1)d$. For $d = 576$, $D = 30$: $70\,272$ and $35\,136$. The second number is
+the one of SmolLM2-135M (@exm-res-normalisation-smollm-count); either is less than a tenth of a percent of a model with
+$10^8$ parameters.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: reads the architecture summary of SmolLM2-135M and sums the parameters of its normalisation
+layers, which should give 35 136.
+:::
+::::
+:::
+
+A normalisation applied twice gives the same result as once. The fifth exercise proves it for both standard forms,
+which matters because a post-norm model applies one normalisation to the output of another.
+
+::: {#exr-res-normalisation-idempotent}
+#### Idempotence
+
+Show that $\mathrm{LN}_0(\mathrm{LN}_0(\mathbf x)) = \mathrm{LN}_0(\mathbf x)$ and $\mathrm{RMS}_0(\mathrm{RMS}_0(\mathbf
+x)) = \mathrm{RMS}_0(\mathbf x)$ wherever the inner map is defined.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $\mathbf y = \mathrm{LN}_0(\mathbf x)$. By @exr-res-normalisation-moments, $\mu(\mathbf y) = 0$ and $\sigma(\mathbf
+y) = 1$, so $\mathbf y \ne \mathbf 0$ lies outside $\operatorname{span}\{\mathbf 1\}$ and $\mathrm{LN}_0(\mathbf y) =
+\mathbf P\mathbf y/\sigma(\mathbf y) = \mathbf y/1 = \mathbf y$. Likewise $\mathbf y = \mathrm{RMS}_0(\mathbf x)$ has
+$\operatorname{rms}(\mathbf y) = 1$, so $\mathrm{RMS}_0(\mathbf y) = \mathbf y$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: applies each standard normalisation of a tiny model twice to random vectors and prints the
+largest difference between one and two applications.
+:::
+::::
+:::
+
+The constant $\varepsilon$ keeps the output strictly inside the sphere of radius $\sqrt d$. The sixth exercise asks how
+large an input must be for this to be negligible, at the width and $\varepsilon$ of SmolLM2-135M.
+
+::: {#exr-res-normalisation-epsilon-threshold}
+#### When $\varepsilon$ matters
+
+Show that $\|\mathrm{RMSNorm}(\mathbf x)\|_2 = \sqrt d\, \operatorname{rms}(\mathbf x)/\sqrt{\operatorname{rms}^2(\mathbf
+x) + \varepsilon}$ when $\mathbf g = \mathbf 1$, and find the $\operatorname{rms}(\mathbf x)$ above which the output
+norm is at least $99\%$ of $\sqrt d$, for $\varepsilon = 10^{-5}$ (the value in SmolLM2-135M's configuration).
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\|\mathbf x\|_2 = \sqrt d \operatorname{rms}(\mathbf x)$, and the map divides $\mathbf x$ by $\sqrt{\operatorname{rms}^2 +
+\varepsilon}$. The ratio to $\sqrt d$ is $r/\sqrt{r^2 + \varepsilon}$ with $r = \operatorname{rms}(\mathbf x)$, an
+increasing function of $r$. It is at least $0.99$ when $r^2 \ge 0.9801\, \varepsilon/0.0199 = 49.25\, \varepsilon$, so
+$r \ge \sqrt{49.25 \times 10^{-5}} = 0.0222$. Coordinates of a typical size $0.02$ or more are normalised to within one
+percent of the standard form; the threshold does not depend on $d$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the residual-stream vectors entering the first RMS normalisation of SmolLM2-135M on a short
+sentence and prints their root mean squares, to compare with the threshold 0.0222.
+:::
+::::
+:::
+
+Zhang and Sennrich compute the gradient of the loss with respect to the gain [@zhangRootMeanSquare2019, Sec. 4.2,
+Eq. 8]. The seventh exercise derives it and shows that it does not depend on the scale of the input.
+
+::: {#exr-res-normalisation-gain-gradient}
+#### The gradient with respect to the gain
+
+Let $\mathbf y = \mathrm{RMSNorm}(\mathbf x)$ with $\varepsilon = 0$ and let $\ell$ be a differentiable function of
+$\mathbf y$. Show that $\partial\ell/\partial\mathbf g = (\partial\ell/\partial\mathbf y) \odot \mathbf
+x/\operatorname{rms}(\mathbf x)$, and that it is unchanged when $\mathbf x$ is replaced by $\alpha\mathbf x$ with $\alpha
+> 0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Coordinatewise $y_i = g_i x_i/\operatorname{rms}(\mathbf x)$, so $\partial y_i/\partial g_j = \delta_{ij}
+x_i/\operatorname{rms}(\mathbf x)$ and by the chain rule $\partial\ell/\partial g_j = (\partial\ell/\partial y_j)
+x_j/\operatorname{rms}(\mathbf x)$. Replacing $\mathbf x$ by $\alpha\mathbf x$ leaves $\mathbf y$ unchanged (both
+numerator and $\operatorname{rms}$ scale by $\alpha$), hence leaves $\partial\ell/\partial\mathbf y$ and $\mathbf
+x/\operatorname{rms}(\mathbf x)$ unchanged.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: computes the gradient of a squared-error loss with respect to the gain of an RMS normalisation of
+a tiny model, at an input and at ten times the input, and prints both.
+:::
+::::
+:::
+
+The eighth exercise looks at the smallest widths. It explains why layer normalisation is useless at $d = 2$ and
+undefined at $d = 1$, while RMS normalisation degenerates more gently.
+
+::: {#exr-res-normalisation-small-width}
+#### Widths one and two
+
+Show that for $d = 1$ the map $\mathrm{LN}_0$ is defined nowhere and $\mathrm{RMS}_0(x) = \operatorname{sign}(x)$, and that
+for $d = 2$ the image of $\mathrm{LN}_0$ is $\{(1, -1)^\top, (-1, 1)^\top\}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+For $d = 1$, $\mathbb R^1 = \operatorname{span}\{\mathbf 1\}$, so every input has $\sigma = 0$; and $x/\sqrt{x^2} = x/|x|$.
+For $d = 2$, $\mathbf P\mathbf x = \frac{x_1 - x_2}2(1, -1)^\top$ and $\sigma = |x_1 - x_2|/2$, so $\mathrm{LN}_0(\mathbf x) =
+\operatorname{sign}(x_1 - x_2)(1, -1)^\top$ for $x_1 \ne x_2$. Both points are attained, by $(1, 0)^\top$ and $(0,
+1)^\top$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: applies the layer normalisation of a width-two tiny model configuration to 1000 random vectors and
+prints the distinct outputs, rounded to six decimals.
+:::
+::::
+:::
+
+Normalisation treats all coordinates alike. The ninth exercise makes this precise: both maps commute with permutations
+of the coordinates but not with a rescaling of individual coordinates.
+
+::: {#exr-res-normalisation-permutation}
+#### Permutations and coordinatewise scaling
+
+Let $\boldsymbol\Pi$ be a permutation matrix and $\mathbf S = \operatorname{diag}(s_1, \dots, s_d)$ with $s_i > 0$. Show that
+$\mathrm{N}(\boldsymbol\Pi\mathbf x) = \boldsymbol\Pi\,\mathrm{N}(\mathbf x)$ for $\mathrm N \in \{\mathrm{LN}_0,
+\mathrm{RMS}_0\}$, and give a vector for which $\mathrm{RMS}_0(\mathbf S\mathbf x) \ne \mathrm{RMS}_0(\mathbf x)$ when
+$\mathbf S$ is not a multiple of $\mathbf I$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\mu$, $\sigma$ and $\operatorname{rms}$ are symmetric functions of the coordinates, so they take the same value at
+$\boldsymbol\Pi\mathbf x$ and $\mathbf x$, and $\mathbf P\boldsymbol\Pi = \boldsymbol\Pi\mathbf P$ because $\boldsymbol\Pi\mathbf
+1 = \mathbf 1$; hence both maps commute with $\boldsymbol\Pi$. If $s_i \ne s_j$, take $\mathbf x = \mathbf e_i + \mathbf
+e_j$. Then $\mathrm{RMS}_0(\mathbf x)$ has equal $i$-th and $j$-th coordinates, while $\mathbf S\mathbf x = s_i\mathbf e_i +
+s_j\mathbf e_j$ is normalised to a vector whose $i$-th and $j$-th coordinates are in the ratio $s_i/s_j \ne 1$. The
+learned gain $\mathbf g$ is what lets the model give the coordinates different scales after normalisation.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: permutes the coordinates of random inputs to the RMS normalisation of a tiny model and checks
+that the outputs are permuted the same way, then repeats with a coordinatewise scaling and prints the difference.
+:::
+::::
+:::
+
+The last exercise proves the causality claim of @exm-res-normalisation-causal, which is what allows normalisation layers
+inside a decoder. It is an induction over the layers that uses the causal mask of attention.
+
+::: {#exr-res-normalisation-causality}
+#### Per-token normalisation preserves causality
+
+In a stack of blocks, each made of per-position normalisations, causal attention (@def-sup-scaled-dot-product-attention
+with the mask that forbids attending to later positions) and per-position feed-forward layers, show that the vector at
+position $t$ after any number of blocks depends only on the inputs at positions $1, \dots, t$. Show that this fails if a
+normalisation uses the mean over all positions of the sequence.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Induction on the number of operations applied. Initially the vector at $t$ is the input at $t$. A per-position
+normalisation or feed-forward layer maps the vector at $t$ to a function of that vector only, so the property is kept.
+Causal attention at $t$ is a weighted sum of value vectors at positions $j \le t$ with weights depending on queries and
+keys at positions $\le t$; by the induction hypothesis each of these depends only on inputs at positions $\le t$, so the
+output does too. Additions of the residual connection combine vectors at the same position. If instead a normalisation
+subtracts $\frac1n\sum_{j=1}^n \mathbf x_j$, the output at $t = 1$ changes with $\mathbf x_n$ for $n > 1$, so the model
+can read the future and the next-token objective becomes trivial to fit.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: changes the last token of a sentence fed to SmolLM2-135M and checks that the hidden states at
+all earlier positions are unchanged in every layer.
+:::
+::::
+:::
+::::
+
+The examples show that both maps send their input to a sphere, and that layer normalisation also removes the mean.
+Zhang and Sennrich organise the comparison as a table of invariances: both maps are invariant to re-scaling the input
+or the weight matrix that produces it, and only layer normalisation is invariant to re-centring
+[@zhangRootMeanSquare2019, Sec. 4.1, Table 1]. The proposition below proves these invariances and adds what the backward
+pass needs, the Jacobians and their norms. The Jacobian of layer normalisation is computed by Xiong et al., who bound its
+norm by $O(\sqrt d/\|\mathbf x\|_2)$ [@xiongLayerNormalizationTransformer2020, Lemma 3 and App. D]; here it is computed
+exactly.
+
+:::: {.statement-box}
+::: {#prp-res-normalisation-invariances}
+#### Invariances and Jacobians of the normalisations
+
+Let $d \ge 2$, and let $\mathrm{LN}_0$ and $\mathrm{RMS}_0$ be the standard forms of @def-res-normalisation, on their
+domains $\mathbf x \notin \operatorname{span}\{\mathbf 1\}$ and $\mathbf x \ne \mathbf 0$.
+
+1. *Re-scaling.* For $\alpha > 0$, $\mathrm{LN}_0(\alpha\mathbf x) = \mathrm{LN}_0(\mathbf x)$ and $\mathrm{RMS}_0(\alpha\mathbf x)
+   = \mathrm{RMS}_0(\mathbf x)$; for $\alpha < 0$ both change sign. In particular, for a matrix $\mathbf W$ and $\delta > 0$,
+   each map gives the same output on $\delta\mathbf W\mathbf x$ as on $\mathbf W\mathbf x$.
+2. *Re-centring.* For every $c \in \mathbb R$, $\mathrm{LN}_0(\mathbf x + c\mathbf 1) = \mathrm{LN}_0(\mathbf x)$. If $\mathbf
+   x \notin \operatorname{span}\{\mathbf 1\}$, then $\mathrm{RMS}_0(\mathbf x + c\mathbf 1) \ne \mathrm{RMS}_0(\mathbf x)$ for
+   every $c \ne 0$ with $\mathbf x + c\mathbf 1 \ne \mathbf 0$.
+3. *Images.* $\mathrm{RMS}_0$ maps onto the sphere $\{\mathbf y : \|\mathbf y\|_2 = \sqrt d\}$ and $\mathrm{LN}_0$ onto its
+   intersection with the hyperplane $\mathbf 1^\perp$.
+4. *Jacobians.* With $\hat{\mathbf x} = \mathbf x/\|\mathbf x\|_2$ and $\hat{\mathbf y} = \mathbf P\mathbf x/\|\mathbf
+   P\mathbf x\|_2$,
+   $$\mathbf J_{\mathrm{RMS}}(\mathbf x) = \frac{1}{\operatorname{rms}(\mathbf x)}\big(\mathbf I - \hat{\mathbf x}\hat{\mathbf
+   x}^\top\big), \qquad \mathbf J_{\mathrm{LN}}(\mathbf x) = \frac{1}{\sigma(\mathbf x)}\Big(\mathbf I - \hat{\mathbf y}\hat{\mathbf
+   y}^\top - \frac1d\mathbf 1\mathbf 1^\top\Big).$$ {#eq-res-norm-jacobians}
+   Their spectral norms are $\|\mathbf J_{\mathrm{RMS}}(\mathbf x)\|_2 = 1/\operatorname{rms}(\mathbf x)$ and, for $d \ge 3$,
+   $\|\mathbf J_{\mathrm{LN}}(\mathbf x)\|_2 = 1/\sigma(\mathbf x)$; for $d = 2$, $\mathbf J_{\mathrm{LN}} = \mathbf 0$.
+:::
+
+::::
+
+*Proof.* (1) $\mu$, $\sigma$ and $\operatorname{rms}$ satisfy $\mu(\alpha\mathbf x) = \alpha\mu(\mathbf x)$, $\sigma(\alpha\mathbf
+x) = |\alpha|\sigma(\mathbf x)$ and $\operatorname{rms}(\alpha\mathbf x) = |\alpha|\operatorname{rms}(\mathbf x)$, so
+$\mathrm{LN}_0(\alpha\mathbf x) = \alpha\mathbf P\mathbf x/(|\alpha|\sigma(\mathbf x)) = \operatorname{sign}(\alpha)
+\mathrm{LN}_0(\mathbf x)$, and likewise for $\mathrm{RMS}_0$. The statement about $\delta\mathbf W\mathbf x$ is the case
+$\alpha = \delta$ applied to the vector $\mathbf W\mathbf x$.
+
+(2) $\mathbf P\mathbf 1 = \mathbf 0$, so $\mathbf P(\mathbf x + c\mathbf 1) = \mathbf P\mathbf x$ and $\sigma(\mathbf x +
+c\mathbf 1) = \|\mathbf P\mathbf x\|_2/\sqrt d = \sigma(\mathbf x)$: the output of $\mathrm{LN}_0$ is unchanged. Suppose
+$\mathrm{RMS}_0(\mathbf x + c\mathbf 1) = \mathrm{RMS}_0(\mathbf x)$. Then $\mathbf x + c\mathbf 1 = \lambda\mathbf x$ with
+$\lambda = \operatorname{rms}(\mathbf x + c\mathbf 1)/\operatorname{rms}(\mathbf x) > 0$, so $c\mathbf 1 = (\lambda -
+1)\mathbf x$. As $c \ne 0$, $\lambda \ne 1$ and $\mathbf x = \frac{c}{\lambda - 1}\mathbf 1 \in \operatorname{span}\{\mathbf
+1\}$, a contradiction.
+
+(3) By @exr-res-normalisation-moments the outputs have norm $\sqrt d$, and those of $\mathrm{LN}_0$ satisfy $\mathbf
+1^\top\mathbf y = 0$. Conversely, a vector $\mathbf y$ of norm $\sqrt d$ has $\operatorname{rms}(\mathbf y) = 1$ and is its own
+image under $\mathrm{RMS}_0$; if moreover $\mathbf 1^\top \mathbf y = 0$, then $\mathbf P\mathbf y = \mathbf y$, $\sigma(\mathbf
+y) = 1$ and $\mathrm{LN}_0(\mathbf y) = \mathbf y$. So both maps are onto.
+
+(4) Write $\mathrm{RMS}_0(\mathbf x) = \sqrt d\, \mathbf x/\|\mathbf x\|_2$. Since $\partial\|\mathbf x\|_2/\partial x_j =
+x_j/\|\mathbf x\|_2$,
+$$\frac{\partial}{\partial x_j}\frac{x_i}{\|\mathbf x\|_2} = \frac{\delta_{ij}}{\|\mathbf x\|_2} - \frac{x_i
+x_j}{\|\mathbf x\|_2^3},$$
+so $\mathbf J_{\mathrm{RMS}}(\mathbf x) = \frac{\sqrt d}{\|\mathbf x\|_2}(\mathbf I - \hat{\mathbf x}\hat{\mathbf x}^\top)$,
+and $\sqrt d/\|\mathbf x\|_2 = 1/\operatorname{rms}(\mathbf x)$. The matrix $\mathbf I - \hat{\mathbf x}\hat{\mathbf
+x}^\top$ is the orthogonal projection onto $\hat{\mathbf x}^\perp$; for $d \ge 2$ it is nonzero, its eigenvalues are $0$
+and $1$, and its spectral norm is $1$. For layer normalisation, @exr-res-normalisation-centring gives $\mathrm{LN}_0 =
+\mathrm{RMS}_0 \circ \mathbf P$, and $\operatorname{rms}(\mathbf P\mathbf x) = \sigma(\mathbf x)$, so by the chain rule
+$$\mathbf J_{\mathrm{LN}}(\mathbf x) = \mathbf J_{\mathrm{RMS}}(\mathbf P\mathbf x)\, \mathbf P = \frac{1}{\sigma(\mathbf
+x)}\big(\mathbf I - \hat{\mathbf y}\hat{\mathbf y}^\top\big)\mathbf P.$$
+Since $\hat{\mathbf y} \perp \mathbf 1$ and $\mathbf P$ is symmetric, $\hat{\mathbf y}^\top\mathbf P = (\mathbf
+P\hat{\mathbf y})^\top = \hat{\mathbf y}^\top$, so $(\mathbf I - \hat{\mathbf y}\hat{\mathbf y}^\top)\mathbf P = \mathbf P -
+\hat{\mathbf y}\hat{\mathbf y}^\top = \mathbf I - \mathbf e\mathbf e^\top - \hat{\mathbf y}\hat{\mathbf y}^\top$ with
+$\mathbf e = \mathbf 1/\sqrt d$. The vectors $\mathbf e$ and $\hat{\mathbf y}$ are orthonormal, so this is the orthogonal
+projection onto the complement of their span, of rank $d - 2$: its spectral norm is $1$ if $d \ge 3$ and the matrix is
+$\mathbf 0$ if $d = 2$. $\square$
+
+The proposition says what the two normalisations remember: a direction, together with, for $\mathrm{RMS}_0$, the
+component along $\mathbf 1$ that $\mathrm{LN}_0$ removes. Zhang and Sennrich's hypothesis is that "the re-scaling
+invariance is the reason for success of LayerNorm, rather than re-centering invariance", which their experiments
+support [@zhangRootMeanSquare2019, Sec. 4]. The proof of item 4 also gives the factor $1/\sigma$ or $1/\operatorname{rms}$
+by which a gradient is multiplied when it passes backwards through a normalisation, which is the quantity the growth
+theorem of the next unit controls.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example checks re-scaling invariance on the vector of @exm-res-normalisation-numbers. It is the direct
+instance of item 1 of @prp-res-normalisation-invariances.
+
+::: {#exm-res-invariance-rescaling}
+#### Scaling by ten
+
+For $\mathbf x = (1, 2, 3, 4)^\top$, $10\mathbf x = (10, 20, 30, 40)^\top$ has mean $25$, variance $125$ and mean square
+$750$. Its centred vector is $(-15, -5, 5, 15)^\top$, divided by $\sqrt{125} = 11.18$ it gives $(-1.342, -0.447, 0.447,
+1.342)^\top$; divided by $\sqrt{750} = 27.39$, $10\mathbf x$ gives $(0.365, 0.730, 1.095, 1.461)^\top$. Both outputs are
+those of $\mathbf x$, and $-10\mathbf x$ gives their negatives.
+:::
+
+The second example checks item 2 on the same vector. It shows that RMS normalisation, unlike layer normalisation, sees
+a shift of all coordinates.
+
+::: {#exm-res-invariance-recentring}
+#### Shifting by five
+
+$\mathbf x + 5\cdot\mathbf 1 = (6, 7, 8, 9)^\top$ has the same centred vector as $\mathbf x$, so $\mathrm{LN}_0$ gives
+$(-1.342, -0.447, 0.447, 1.342)^\top$ again. Its mean square is $(36 + 49 + 64 + 81)/4 = 57.5$, so $\mathrm{RMS}_0(\mathbf
+x + 5\cdot\mathbf 1) = (0.791, 0.923, 1.055, 1.187)^\top$, closer to $\mathbf 1$ than $\mathrm{RMS}_0(\mathbf x)$. As
+$c \to \infty$, $\mathrm{RMS}_0(\mathbf x + c\mathbf 1) \to \mathbf 1$: a large common offset drowns the pattern.
+:::
+
+Normalisations follow linear layers, and item 1 is usually stated for the weight matrix of that layer
+[@zhangRootMeanSquare2019, Sec. 4.1, Eq. 7]. The third example shows the consequence for the gradient with respect to
+that matrix.
+
+::: {#exm-res-invariance-weight-scaling}
+#### Scaling a weight matrix
+
+Let $\mathbf y = \mathrm{RMS}_0(\mathbf W\mathbf x)$ and $\ell$ a loss depending on $\mathbf y$. Replacing $\mathbf W$ by
+$\delta\mathbf W$, $\delta > 0$, leaves $\mathbf y$ and $\ell$ unchanged. The gradient, however, is
+$\partial\ell/\partial\mathbf W = \mathbf J_{\mathrm{RMS}}(\mathbf W\mathbf x)^\top (\partial\ell/\partial\mathbf y)\,
+\mathbf x^\top$, and by @eq-res-norm-jacobians $\mathbf J_{\mathrm{RMS}}(\delta\mathbf v) = \mathbf
+J_{\mathrm{RMS}}(\mathbf v)/\delta$. So the gradient at $\delta\mathbf W$ is $1/\delta$ times the gradient at $\mathbf
+W$, the "negative correlation with weight matrix scaling" that Zhang and Sennrich describe as an implicit learning-rate
+adaptation [@zhangRootMeanSquare2019, Sec. 4.2, Eqs. 9-10].
+:::
+
+Layer normalisation is also invariant to a shift of the weight matrix in which every row receives the same vector. The
+fourth example derives this entry of Zhang and Sennrich's table from item 2.
+
+::: {#exm-res-invariance-weight-recentring}
+#### Re-centring a weight matrix
+
+Let $\mathbf W' = \mathbf W + \mathbf 1\mathbf c^\top$ for some $\mathbf c \in \mathbb R^k$, where $\mathbf W \in \mathbb
+R^{d\times k}$. Then $\mathbf W'\mathbf x = \mathbf W\mathbf x + (\mathbf c^\top\mathbf x)\mathbf 1$, a shift of every
+coordinate by the same scalar, and $\mathrm{LN}_0(\mathbf W'\mathbf x) = \mathrm{LN}_0(\mathbf W\mathbf x)$ for every $\mathbf
+x$. A layer followed by layer normalisation therefore has a $k$-dimensional family of weight matrices with the same
+function, which RMS normalisation does not have [@zhangRootMeanSquare2019, Table 1].
+:::
+
+The fifth example evaluates the Jacobian norm of item 4 on the running vector. It shows that the backward pass through
+a normalisation divides gradients by the scale of the input.
+
+::: {#exm-res-invariance-jacobian-norm}
+#### The Jacobian norm on numbers
+
+For $\mathbf x = (1, 2, 3, 4)^\top$, $\operatorname{rms}(\mathbf x) = \sqrt{7.5} = 2.739$ and $\sigma(\mathbf x) = \sqrt{1.25} =
+1.118$, so $\|\mathbf J_{\mathrm{RMS}}(\mathbf x)\|_2 = 0.365$ and $\|\mathbf J_{\mathrm{LN}}(\mathbf x)\|_2 = 0.894$. At
+$10\mathbf x$ both are ten times smaller. A gradient arriving at the output of the normalisation is multiplied by at
+most these numbers on its way to the input.
+:::
+
+At width two, layer normalisation is locally constant: its image has two points (@exm-res-normalisation-two-dimensions).
+The sixth example confirms that the Jacobian formula agrees.
+
+::: {#exm-res-invariance-jacobian-two}
+#### Width two again
+
+For $d = 2$, $\mathbf e = (1, 1)^\top/\sqrt2$ and $\hat{\mathbf y} = \pm(1, -1)^\top/\sqrt2$ form an orthonormal basis of
+$\mathbb R^2$, so $\mathbf I - \mathbf e\mathbf e^\top - \hat{\mathbf y}\hat{\mathbf y}^\top = \mathbf 0$ and $\mathbf
+J_{\mathrm{LN}} = \mathbf 0$. No gradient passes through a layer normalisation of width two, consistent with
+$\mathrm{LN}_0(\mathbf x) = \operatorname{sign}(x_1 - x_2)(1, -1)^\top$ being constant on each side of the line $x_1 =
+x_2$.
+:::
+
+The Jacobians have a null space, the directions in which the input can move without changing the output. The seventh
+example identifies it and explains the factor in the other directions.
+
+::: {#exm-res-invariance-null-space}
+#### Radial and tangent directions
+
+$\mathbf J_{\mathrm{RMS}}(\mathbf x)\mathbf x = \mathbf 0$: moving along $\mathbf x$ only rescales it, which item 1 says
+the map ignores. For $\mathbf v \perp \mathbf x$, $\mathbf J_{\mathrm{RMS}}(\mathbf x)\mathbf v = \mathbf
+v/\operatorname{rms}(\mathbf x)$: a tangent step of length $\eta$ moves the output, which lies on the sphere of radius
+$\sqrt d$, by $\eta\sqrt d/\|\mathbf x\|_2$, the length of the step seen from the centre at the scale of the sphere. For
+layer normalisation the null space also contains $\mathbf 1$, by item 2.
+:::
+
+Murphy describes the image of layer normalisation as a sphere [@murphy2023probabilistic, Sec. 16.2.5]. The eighth
+example makes item 3 concrete at width three, where the image is a circle.
+
+::: {#exm-res-invariance-three}
+#### Width three
+
+For $d = 3$ the outputs of $\mathrm{LN}_0$ lie on the circle of radius $\sqrt3$ in the plane $y_1 + y_2 + y_3 = 0$.
+For instance $\mathbf x = (0, 1, 5)^\top$ has $\mu = 2$, $\mathbf P\mathbf x = (-2, -1, 3)^\top$, $\sigma^2 = 14/3$ and
+$\mathrm{LN}_0(\mathbf x) = (-0.926, -0.463, 1.389)^\top$, whose coordinates sum to $0$ and whose squared norm is $3$.
+The Jacobian is $\sigma^{-1}$ times the projection onto the line in that plane orthogonal to $\hat{\mathbf y}$, the
+tangent to the circle: a matrix of rank one.
+:::
+
+The invariance of item 1 holds for a whole pre-norm network, not only for one layer. The ninth example states the
+simplest form of this, which the exercises prove.
+
+::: {#exm-res-invariance-network}
+#### Scaling a whole network
+
+Consider a stack in which each block adds to its input a sublayer output computed from a normalised copy of that input,
+and the output is normalised at the end (the pre-norm blocks of the next unit). If the input vectors and the last
+linear map of every sublayer are multiplied by the same $\alpha > 0$, every vector in the stack is multiplied by
+$\alpha$, by induction, and the final normalisation removes $\alpha$: the network computes the same function. The scale
+of the residual stream is therefore not determined by the function, only by the parameters and the initialisation.
+:::
+
+The tenth example combines the operation counts of @exm-res-normalisation-cost with the invariances. It summarises what
+is lost and what is saved by dropping the centring step.
+
+::: {#exm-res-invariance-trade}
+#### What RMS normalisation gives up
+
+RMS normalisation loses item 2 and the weight re-centring of @exm-res-invariance-weight-recentring, and keeps item 1 and
+the gradient behaviour of @exm-res-invariance-weight-scaling. In exchange it saves $3d$ of $7d$ elementwise operations,
+one reduction and the $d$ bias parameters per layer. Zhang and Sennrich report "comparable performance against
+LayerNorm" with running time reduced by $7\%$ to $64\%$ [@zhangRootMeanSquare2019, Abstract], and SmolLM2-135M, whose
+weights hold only gains for its normalisations, is a model that made this choice.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise is a direct check of item 1 for negative factors. It also shows why the gain cannot be absorbed into
+the sign.
+
+::: {#exr-res-invariance-negative}
+#### Negative factors
+
+Show that $\mathrm{N}(\alpha\mathbf x) = -\mathrm{N}(\mathbf x)$ for $\alpha < 0$ and $\mathrm N \in \{\mathrm{LN}_0,
+\mathrm{RMS}_0\}$, and compute $\mathrm{RMS}_0(-2\mathbf x)$ for $\mathbf x = (3, 1, 1, 3)^\top$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+From the proof of item 1, $\mathrm N(\alpha\mathbf x) = \operatorname{sign}(\alpha)\mathrm N(\mathbf x)$, which is $-\mathrm
+N(\mathbf x)$ for $\alpha < 0$. By @exr-res-normalisation-compute, $\mathrm{RMS}_0(-2\mathbf x) = -(1.342, 0.447, 0.447,
+1.342)^\top$. The map is invariant to positive scalings only: the sign of the input is information it keeps.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: applies the RMS normalisation of a tiny model configuration to $(3, 1, 1, 3)$ multiplied by $2$
+and by $-2$ and prints both outputs.
+:::
+::::
+:::
+
+The second exercise refines item 2: it asks which inputs RMS normalisation is invariant to shifting after all. The
+answer is a one-dimensional exception.
+
+::: {#exr-res-invariance-constant-shift}
+#### The exceptional inputs
+
+Find all $\mathbf x \ne \mathbf 0$ and $c \ne 0$ with $\mathbf x + c\mathbf 1 \ne \mathbf 0$ and $\mathrm{RMS}_0(\mathbf x +
+c\mathbf 1) = \mathrm{RMS}_0(\mathbf x)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By item 2, $\mathbf x$ must lie in $\operatorname{span}\{\mathbf 1\}$, say $\mathbf x = a\mathbf 1$ with $a \ne 0$. Then
+$\mathrm{RMS}_0(a\mathbf 1) = \operatorname{sign}(a)\mathbf 1$ and $\mathrm{RMS}_0((a + c)\mathbf 1) = \operatorname{sign}(a +
+c)\mathbf 1$. They are equal exactly when $a + c$ has the sign of $a$. So the solutions are $\mathbf x = a\mathbf 1$ with
+$a \neq 0$ and $c$ such that $(a + c)/a > 0$, $c \ne 0$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: applies the RMS normalisation of a tiny model to $2\cdot\mathbf 1$ shifted by $c = 1, -1, -3$ and
+prints the three outputs.
+:::
+::::
+:::
+
+The third exercise evaluates @eq-res-norm-jacobians at a point of the plane. It is a direct computation that the reader
+can compare with a finite difference.
+
+::: {#exr-res-invariance-jacobian-compute}
+#### A Jacobian in the plane
+
+Compute $\mathbf J_{\mathrm{RMS}}(\mathbf x)$ for $\mathbf x = (3, 4)^\top$ and its spectral norm.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\|\mathbf x\|_2 = 5$, $\hat{\mathbf x} = (0.6, 0.8)^\top$, $\operatorname{rms}(\mathbf x) = 5/\sqrt2$ and $\mathbf I -
+\hat{\mathbf x}\hat{\mathbf x}^\top = \begin{pmatrix} 0.36 & -0.48 \\ -0.48 & 0.64\end{pmatrix}$. Multiplying by
+$\sqrt2/5 = 0.283$,
+$$\mathbf J_{\mathrm{RMS}}(\mathbf x) = \begin{pmatrix} 0.102 & -0.136 \\ -0.136 & 0.181\end{pmatrix},$$
+with spectral norm $0.283$. It maps $\mathbf x$ to $\mathbf 0$ and the tangent $(-0.8, 0.6)^\top$ to $0.283$ times
+itself.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: computes the Jacobian of the RMS normalisation of a width-two tiny model at $(3, 4)$ by automatic
+differentiation and prints it with its largest singular value.
+:::
+::::
+:::
+
+The fourth exercise compares the exact norm of item 4 with the bound of Xiong et al. It shows when the bound is
+attained and when it can be far from the truth.
+
+::: {#exr-res-invariance-xiong-bound}
+#### Comparing with Xiong's bound
+
+Xiong et al. state $\|\mathbf J_{\mathrm{LN}}(\mathbf x)\|_2 = O(\sqrt d/\|\mathbf x\|_2)$
+[@xiongLayerNormalizationTransformer2020, Lemma 3]. Show that for $d \ge 3$, $\|\mathbf J_{\mathrm{LN}}(\mathbf x)\|_2 \ge
+\sqrt d/\|\mathbf x\|_2$, with equality if and only if $\mu(\mathbf x) = 0$, and give a family of vectors on which the ratio
+of the two sides is unbounded.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By item 4, $\|\mathbf J_{\mathrm{LN}}\|_2 = 1/\sigma(\mathbf x) = \sqrt d/\|\mathbf P\mathbf x\|_2$, and $\|\mathbf P\mathbf
+x\|_2 \le \|\mathbf x\|_2$ because $\mathbf P$ is an orthogonal projection, with equality if and only if $\mathbf x \in
+\mathbf 1^\perp$, that is $\mu(\mathbf x) = 0$. For $\mathbf x_c = c\mathbf 1 + \mathbf v$ with a fixed $\mathbf v \perp
+\mathbf 1$, $\mathbf v \neq \mathbf 0$, the left side is $\sqrt d/\|\mathbf v\|_2$ and the right side $\sqrt d/\sqrt{c^2 d +
+\|\mathbf v\|_2^2}$, so the ratio tends to infinity as $c \to \infty$. Xiong's bound uses $\|\mathbf x\|_2$ in place of
+$\|\mathbf P\mathbf x\|_2$, which is accurate when the mean of the coordinates is small compared with their spread, as it
+is for random vectors at initialisation.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: computes the largest singular value of the Jacobian of a width-576 layer normalisation at
+$c\mathbf 1 + \mathbf v$ for a random $\mathbf v \perp \mathbf 1$ and $c = 0, 1, 10$, next to $\sqrt d/\|\mathbf x\|_2$.
+:::
+::::
+:::
+
+Item 1 says that the normalisations are homogeneous of degree zero. The fifth exercise derives two consequences for the
+Jacobians, the first of which is Euler's identity for homogeneous functions.
+
+::: {#exr-res-invariance-homogeneity}
+#### Homogeneity of the Jacobians
+
+Let $\mathrm N \in \{\mathrm{LN}_0, \mathrm{RMS}_0\}$. Without using @eq-res-norm-jacobians, show from item 1 that $\mathbf
+J_{\mathrm N}(\mathbf x)\mathbf x = \mathbf 0$ and $\mathbf J_{\mathrm N}(\alpha\mathbf x) = \mathbf J_{\mathrm N}(\mathbf
+x)/\alpha$ for $\alpha > 0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Differentiate $\mathrm N(\alpha\mathbf x) = \mathrm N(\mathbf x)$ with respect to $\alpha$ at $\alpha = 1$: the left
+side gives $\mathbf J_{\mathrm N}(\mathbf x)\mathbf x$, the right side $\mathbf 0$. Differentiate the same identity with
+respect to $\mathbf x$ at fixed $\alpha$: the chain rule gives $\alpha\mathbf J_{\mathrm N}(\alpha\mathbf x) = \mathbf
+J_{\mathrm N}(\mathbf x)$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: computes the Jacobian of an RMS normalisation of a tiny model at a random $\mathbf x$ and at
+$3\mathbf x$ by automatic differentiation and prints the norm of $\mathbf J\mathbf x$ and the ratio of the two Jacobians.
+:::
+::::
+:::
+
+Zhang and Sennrich call the $1/\delta$ factor of @exm-res-invariance-weight-scaling an implicit learning-rate
+adaptation. The sixth exercise makes this precise for one gradient step.
+
+::: {#exr-res-invariance-effective-learning-rate}
+#### The effective learning rate
+
+Let $\ell(\mathbf W) = f(\mathrm{RMS}_0(\mathbf W\mathbf x))$ and take one gradient step $\mathbf W \mapsto \mathbf W - \eta
+\nabla\ell(\mathbf W)$. Show that the step at $\delta\mathbf W$ changes the function computed exactly as a step at
+$\mathbf W$ with learning rate $\eta/\delta^2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By @exm-res-invariance-weight-scaling, $\nabla\ell(\delta\mathbf W) = \nabla\ell(\mathbf W)/\delta$. The step from
+$\delta\mathbf W$ reaches $\delta\mathbf W - (\eta/\delta)\nabla\ell(\mathbf W) = \delta\big(\mathbf W -
+(\eta/\delta^2)\nabla\ell(\mathbf W)\big)$. By item 1 the function computed by $\delta\mathbf W'$ is that of $\mathbf W'$,
+so the new function is the one reached from $\mathbf W$ with learning rate $\eta/\delta^2$. Weights that grow during
+training therefore take effectively smaller steps.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: takes one gradient step on a tiny model with an RMS-normalised linear layer from $\mathbf W$ with
+rate $\eta/4$ and from $2\mathbf W$ with rate $\eta$, and compares the two resulting outputs.
+:::
+::::
+:::
+
+In practice $\varepsilon > 0$, and the Jacobian of @eq-res-norm-jacobians changes. The seventh exercise computes it and
+shows that $\varepsilon$ caps the factor by which a gradient can be amplified.
+
+::: {#exr-res-invariance-epsilon-jacobian}
+#### The Jacobian with $\varepsilon$
+
+For $\mathbf g = \mathbf 1$ and $\varepsilon > 0$, show that the Jacobian of RMS normalisation is
+$$\frac{1}{\sqrt{m + \varepsilon}}\Big(\mathbf I - \frac{\mathbf x\mathbf x^\top}{d(m + \varepsilon)}\Big), \qquad m =
+\operatorname{rms}^2(\mathbf x),$$
+that its spectral norm is $1/\sqrt{m + \varepsilon} \le 1/\sqrt\varepsilon$ for $d \ge 2$, and evaluate the cap for
+$\varepsilon = 10^{-5}$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With $s = (m + \varepsilon)^{-1/2}$, $\partial m/\partial x_j = 2x_j/d$ and $\partial s/\partial x_j = -s^3 x_j/d$, so
+$\partial (s x_i)/\partial x_j = s\delta_{ij} - s^3 x_i x_j/d$, which is the stated matrix. It has eigenvalue $s$ on
+$\mathbf x^\perp$, a space of dimension $d - 1 \ge 1$, and eigenvalue $s(1 - m/(m + \varepsilon)) = s\varepsilon/(m +
+\varepsilon) < s$ on $\mathbf x$; the matrix is symmetric, so its spectral norm is $s \le \varepsilon^{-1/2}$. For
+$\varepsilon = 10^{-5}$ the cap is $316$. With $\varepsilon = 0$ the norm $1/\operatorname{rms}(\mathbf x)$ is unbounded
+as $\mathbf x \to \mathbf 0$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: computes the largest singular value of the Jacobian of an RMS normalisation with $\varepsilon =
+10^{-5}$ at inputs of root mean square $1$, $10^{-2}$ and $10^{-4}$.
+:::
+::::
+:::
+
+Zhang and Sennrich also propose a cheaper variant, partial RMS normalisation, which estimates the root mean square from
+the first $k$ coordinates only [@zhangRootMeanSquare2019, Sec. 5]. The eighth exercise asks which parts of
+@prp-res-normalisation-invariances survive.
+
+::: {#exr-res-invariance-partial}
+#### Partial RMS normalisation
+
+Let $\operatorname{rms}_k(\mathbf x) = \sqrt{\frac1k\sum_{i=1}^k x_i^2}$ and $\mathrm{pRMS}(\mathbf x) = \mathbf
+x/\operatorname{rms}_k(\mathbf x)$ for $1 \le k < d$. Show that it is invariant to re-scaling, and that its output does not
+have a fixed norm.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\operatorname{rms}_k(\alpha\mathbf x) = |\alpha|\operatorname{rms}_k(\mathbf x)$, so the proof of item 1 applies unchanged.
+The output has $\|\mathrm{pRMS}(\mathbf x)\|_2^2 = \|\mathbf x\|_2^2/\operatorname{rms}_k^2(\mathbf x) = k + \sum_{i>k}
+x_i^2/\operatorname{rms}_k^2(\mathbf x)$, which equals $k$ when the last $d - k$ coordinates vanish and is arbitrarily large
+when they dominate. Item 3 fails: the output is not on a sphere, which is the price of the cheaper statistic.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: implements partial RMS normalisation with $k = 36$ of $576$ coordinates in a tiny model and prints
+the spread of output norms over 1000 random inputs.
+:::
+::::
+:::
+
+The ninth exercise proves the network-level invariance of @exm-res-invariance-network. It is the reason why the scale
+of the residual stream is free and why the theorem of the next unit has to fix it by an initialisation.
+
+::: {#exr-res-invariance-network-proof}
+#### Scale invariance of a normalised stack
+
+Let $\mathbf h^{(0)}$ be an input, and for $l = 1, \dots, D$ let $\mathbf h^{(l)} = \mathbf h^{(l-1)} + \mathbf
+A_l\, \mathbf f_l(\mathrm N(\mathbf h^{(l-1)}))$, where $\mathrm N$ is $\mathrm{LN}_0$ or $\mathrm{RMS}_0$, $\mathbf f_l$
+is any function and $\mathbf A_l$ a matrix; the output is $\mathrm N(\mathbf h^{(D)})$. Show that replacing $\mathbf
+h^{(0)}$ by $\alpha\mathbf h^{(0)}$ and every $\mathbf A_l$ by $\alpha\mathbf A_l$, $\alpha > 0$, leaves the output
+unchanged.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $\mathbf h'^{(l)}$ be the vectors of the modified stack. We show $\mathbf h'^{(l)} = \alpha\mathbf h^{(l)}$ by
+induction. It holds for $l = 0$. If it holds for $l - 1$, then $\mathrm N(\mathbf h'^{(l-1)}) = \mathrm N(\mathbf
+h^{(l-1)})$ by item 1, so $\mathbf h'^{(l)} = \alpha\mathbf h^{(l-1)} + \alpha\mathbf A_l\mathbf f_l(\mathrm N(\mathbf
+h^{(l-1)})) = \alpha\mathbf h^{(l)}$. Finally $\mathrm N(\alpha\mathbf h^{(D)}) = \mathrm N(\mathbf h^{(D)})$. The same is
+true with gains and with several positions, as long as each $\mathbf f_l$ reads the stream only through $\mathrm N$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: multiplies the embeddings and the output projections of attention and feed-forward layers of a
+tiny pre-norm model by 4 and compares the logits with those of the original model.
+:::
+::::
+:::
+
+The last exercise shows that the invariance of the previous exercise is particular to normalising before each
+sublayer. In the original placement, where each sublayer reads the raw sum, it fails, for a reason the next unit
+develops.
+
+::: {#exr-res-invariance-post-norm-fails}
+#### Post-norm is not scale invariant
+
+Take $d = 2$ and a single post-norm block $\mathbf h^{(1)} = \mathrm{RMS}_0\big(\mathbf h^{(0)} + \mathbf A\,
+\tanh(\mathbf h^{(0)})\big)$, with $\tanh$ applied coordinatewise and $\mathbf A = \mathbf I$. Compute $\mathbf h^{(1)}$ for
+$\mathbf h^{(0)} = (1, -0.5)^\top$, and again after replacing $\mathbf h^{(0)}$ by $10\mathbf h^{(0)}$ and $\mathbf A$ by
+$10\mathbf A$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The original sum is $(1 + \tanh 1, -0.5 - \tanh 0.5)^\top = (1.762, -0.962)^\top$, with norm $2.007$, so $\mathbf h^{(1)} =
+\sqrt2\,(1.762, -0.962)^\top/2.007 = (1.241, -0.678)^\top$. The modified sum is $(10 + 10\tanh 10, -5 - 10\tanh 5)^\top =
+(20.000, -14.999)^\top$, with norm $25.0$, normalised to $(1.131, -0.848)^\top$. The outputs differ because the sublayer
+reads the unnormalised stream: $\tanh(10\mathbf h^{(0)})$ is not $\tanh(\mathbf h^{(0)})$, and no rescaling of $\mathbf A$
+can compensate for every input at once. In a pre-norm block the sublayer would have read $\mathrm{RMS}_0(10\mathbf
+h^{(0)}) = \mathrm{RMS}_0(\mathbf h^{(0)})$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: evaluates a one-block post-norm tiny model with a tanh feed-forward layer at $(1, -0.5)$ before and
+after multiplying the input and the output projection by 10, and prints both outputs.
+:::
+::::
+:::
+::::
+
+## The residual stream and the placement of the normalisation
+
+A residual connection adds a block's input to its output, so that the block only has to learn a correction to the
+identity [@bishop2024deeplearning, Sec. 9.5, Eq. 9.38; @murphy2023probabilistic, Sec. 16.2.4]. Fundamentals of
+Machine Learning defines it for convolutional networks (@def-sup-residual-block). In a transformer every sublayer, the
+attention and the feed-forward layer, is wrapped in such a connection, so the vector of each token is a running sum to
+which each sublayer adds its contribution; Bishop writes both placements of the normalisation that appear in practice
+[@bishop2024deeplearning, Sec. 12.1.7, Eqs. 12.20-12.23]. The definition gives them names and fixes the notation for
+the rest of the chapter.
+
+:::: {.statement-box}
+::: {#def-res-pre-norm-block}
+#### Residual stream, pre-norm and post-norm blocks
+
+Let $\mathbf h_1^{(0)}, \dots, \mathbf h_n^{(0)} \in \mathbb R^d$ be the embeddings of a sequence of $n$ tokens. For $l = 1,
+\dots, D$ let $\mathrm{Attn}^{(l)}$ be a causal multi-head self-attention sublayer (@def-sup-multi-head-attention, with
+the mask that forbids attending to later positions), mapping $n$ vectors of $\mathbb R^d$ to $n$ vectors of $\mathbb R^d$,
+let $\mathrm{FFN}^{(l)} : \mathbb R^d \to \mathbb R^d$ be a feed-forward layer applied at each position, and let
+$\mathrm N^{(l,1)}, \mathrm N^{(l,2)}, \mathrm N^{(\mathrm f)}$ be normalisation layers (@def-res-normalisation), each
+with its own parameters.
+
+1. A **pre-norm block** maps $\mathbf h^{(l-1)}_{1:n}$ to $\mathbf h^{(l)}_{1:n}$ by
+   $$\begin{aligned}
+   \mathbf a_t^{(l)} &= \mathrm{Attn}^{(l)}\big(\mathrm N^{(l,1)}(\mathbf h_1^{(l-1)}), \dots, \mathrm N^{(l,1)}(\mathbf
+   h_n^{(l-1)})\big)_t, & \mathbf h_t^{(l-\frac12)} &= \mathbf h_t^{(l-1)} + \mathbf a_t^{(l)},\\
+   \mathbf m_t^{(l)} &= \mathrm{FFN}^{(l)}\big(\mathrm N^{(l,2)}(\mathbf h_t^{(l-\frac12)})\big), & \mathbf h_t^{(l)} &=
+   \mathbf h_t^{(l-\frac12)} + \mathbf m_t^{(l)},
+   \end{aligned}$$
+   and a pre-norm model ends with the **final normalisation** $\mathrm N^{(\mathrm f)}(\mathbf h_t^{(D)})$, which is passed
+   to the output layer.
+2. A **post-norm block** maps $\mathbf h^{(l-1)}_{1:n}$ to $\mathbf h^{(l)}_{1:n}$ by
+   $$\mathbf h_t^{(l-\frac12)} = \mathrm N^{(l,1)}\big(\mathbf h_t^{(l-1)} + \mathrm{Attn}^{(l)}(\mathbf h_{1:n}^{(l-1)})_t\big),
+   \qquad \mathbf h_t^{(l)} = \mathrm N^{(l,2)}\big(\mathbf h_t^{(l-\frac12)} + \mathrm{FFN}^{(l)}(\mathbf h_t^{(l-\frac12)})\big),$$
+   and a post-norm model passes $\mathbf h_t^{(D)}$ to the output layer directly.
+
+In a pre-norm model the sequence $\mathbf h_t^{(0)}, \mathbf h_t^{(\frac12)}, \mathbf h_t^{(1)}, \dots, \mathbf
+h_t^{(D)}$ is the **residual stream** of position $t$, and $\mathbf a_t^{(l)}$, $\mathbf m_t^{(l)}$ are the **writes** of
+the sublayers of block $l$ to it, so that
+$$\mathbf h_t^{(D)} = \mathbf h_t^{(0)} + \sum_{l=1}^{D}\big(\mathbf a_t^{(l)} + \mathbf m_t^{(l)}\big).$$ {#eq-res-stream-sum}
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example writes @eq-res-stream-sum for two blocks, step by step from the definition. It is the identity that
+gives the residual stream its name: nothing is ever overwritten, only added.
+
+::: {#exm-res-stream-two-blocks}
+#### Two blocks
+
+For $D = 2$, $\mathbf h_t^{(1)} = \mathbf h_t^{(0)} + \mathbf a_t^{(1)} + \mathbf m_t^{(1)}$ and $\mathbf h_t^{(2)} = \mathbf
+h_t^{(1)} + \mathbf a_t^{(2)} + \mathbf m_t^{(2)} = \mathbf h_t^{(0)} + \mathbf a_t^{(1)} + \mathbf m_t^{(1)} + \mathbf
+a_t^{(2)} + \mathbf m_t^{(2)}$. Each write depends on everything written before it at its own and earlier positions,
+through the normalised input of its sublayer, but enters the sum unchanged. In a post-norm model there is no such
+sum: each normalisation rescales and re-centres everything written so far.
+:::
+
+Adding a sublayer's output to its input requires both to have the same dimension. The second example notes how
+transformers meet this requirement, which Bishop discusses for residual networks in general.
+
+::: {#exm-res-stream-dimension}
+#### One width throughout
+
+Bishop observes that the skip connections "require the input and all the intermediate variables to have the same
+dimensionality", and that a change of dimension needs a learned matrix on the skip path, $\mathbf z_l = \mathbf
+F_l(\mathbf z_{l-1}) + \mathbf W\mathbf z_{l-1}$ [@bishop2024deeplearning, Sec. 9.5, Eq. 9.41]. A transformer keeps the
+width $d$ of every $\mathbf h_t^{(l)}$ equal to that of the embeddings, so every skip path is the identity; the feed-forward
+layer widens to $d_{\text{ff}}$ only inside its own write.
+:::
+
+The two placements appear in the models of the reference texts. The third example locates them, starting from the
+block of @sec-sup-transformers.
+
+::: {#exm-res-stream-which-placement}
+#### Which models use which placement
+
+The encoder block of @sec-sup-transformers, "Add & Norm" after each sublayer, is the post-norm block, as in the original
+transformer of @vaswani2017attention. Raschka's GPT-2 block normalises before the attention and before the feed-forward
+layer and adds the input back afterwards, and his model applies a final layer normalisation before the output layer: a
+pre-norm model. He notes that the original placement "often leads to worse training dynamics"
+[@raschkaBuildLargeLanguage2025, Secs. 4.5-4.6, Listing 4.6]. Bishop gives both, saying that pre-norm "can result in more
+effective optimization" [@bishop2024deeplearning, Sec. 12.1.7].
+:::
+
+The weights of a released model show the placement through the normalisation layers they contain. The fourth example
+reads them for SmolLM2-135M.
+
+::: {#exm-res-stream-smollm}
+#### The blocks of SmolLM2-135M
+
+The weights of SmolLM2-135M contain, for each of its $30$ blocks, two RMS-normalisation gains of size $576$, one before
+the attention and one between attention and feed-forward layer, and one more gain for a normalisation after the last
+block. A final normalisation belongs to a pre-norm model: in a post-norm model the last block already ends with one. The
+residual stream of each token receives $60$ writes on top of its embedding.
+:::
+
+When every sublayer writes zero, the two placements compute very different functions. The fifth example compares them,
+which is the situation at initialisation when the last matrix of every sublayer starts at zero.
+
+::: {#exm-res-stream-zero-writes}
+#### Blocks that write nothing
+
+If every $\mathrm{Attn}^{(l)}$ and $\mathrm{FFN}^{(l)}$ outputs $\mathbf 0$, a pre-norm model has $\mathbf h_t^{(D)} = \mathbf
+h_t^{(0)}$, and it outputs $\mathrm N^{(\mathrm f)}(\mathbf h_t^{(0)})$: the identity followed by one normalisation. A
+post-norm model with standard normalisations outputs $\mathrm N(\mathrm N(\cdots\mathrm N(\mathbf h_t^{(0)})\cdots)) =
+\mathrm N(\mathbf h_t^{(0)})$ by idempotence (@exr-res-normalisation-idempotent), the same function; the two differ in
+their derivatives, as the eighth example below shows.
+:::
+
+Bishop expands a residual network into a sum of paths of different lengths [@bishop2024deeplearning, Sec. 9.5,
+Eq. 9.40]. The sixth example counts the paths for linear blocks, where the expansion is exact.
+
+::: {#exm-res-stream-paths}
+#### A residual network as a sum of paths
+
+Take three blocks $\mathbf z \mapsto \mathbf z + \mathbf A_l\mathbf z$ with matrices $\mathbf A_l$. The output is
+$(\mathbf I + \mathbf A_3)(\mathbf I + \mathbf A_2)(\mathbf I + \mathbf A_1)\mathbf x$, and expanding the product gives
+$$\mathbf x + (\mathbf A_1 + \mathbf A_2 + \mathbf A_3)\mathbf x + (\mathbf A_2\mathbf A_1 + \mathbf A_3\mathbf A_1 +
+\mathbf A_3\mathbf A_2)\mathbf x + \mathbf A_3\mathbf A_2\mathbf A_1\mathbf x,$$
+eight paths: one of length $0$, three of length $1$, three of length $2$ and one of length $3$. Bishop's reading is that
+the network behaves like an ensemble of shallow and deep subnetworks, and that the short paths smooth the error surface.
+:::
+
+The paths of the previous example have a counterpart for derivatives. The seventh example computes the Jacobian of a
+pre-norm block and shows that it always contains the identity.
+
+::: {#exm-res-stream-jacobian}
+#### The Jacobian of a pre-norm block
+
+Consider one position and a block with only a feed-forward sublayer, $\mathbf h' = \mathbf h + \mathbf F(\mathrm
+N(\mathbf h))$. Its Jacobian is
+$$\frac{\partial\mathbf h'}{\partial\mathbf h} = \mathbf I + \mathbf J_{\mathbf F}(\mathrm N(\mathbf h))\,\mathbf
+J_{\mathrm N}(\mathbf h).$$
+For $D$ such blocks the Jacobian $\partial\mathbf h^{(D)}/\partial\mathbf h^{(0)}$ is a product of $D$ such factors, and
+expanding it as in @exm-res-stream-paths gives $2^D$ terms, of which one is exactly $\mathbf I$. A gradient arriving at
+$\mathbf h^{(D)}$ therefore reaches $\mathbf h^{(0)}$ unchanged along one path, whatever the sublayers do.
+:::
+
+In a post-norm block every path, including the one that skips both sublayers, passes through the normalisations. The
+eighth example bounds the contribution of that path, using the scale that the growth theorem below gives for the
+normalised sums.
+
+::: {#exm-res-stream-post-norm-path}
+#### The skip path of a post-norm model
+
+In a post-norm model the term of $\partial\mathbf h^{(D)}/\partial\mathbf h^{(0)}$ that skips every sublayer is the product
+of the $2D$ normalisation Jacobians, $\prod_l \mathbf J_{\mathrm N}(\mathbf v^{(l)})\mathbf J_{\mathrm N}(\mathbf
+u^{(l)})$, where $\mathbf u^{(l)}, \mathbf v^{(l)}$ are the two sums that block $l$ normalises. With RMS normalisation each
+factor has norm $1/\operatorname{rms}$ of its input (@prp-res-normalisation-invariances). If, as the growth theorem gives in
+expectation, $\operatorname{rms}^2(\mathbf v^{(l)}) = 3/2$ and $\operatorname{rms}^2(\mathbf u^{(l)}) \ge 1$, this term has norm
+at most $(2/3)^{D/2}$: $0.088$ for $D = 12$. In a pre-norm model the same term is $\mathbf I$.
+:::
+
+The ninth example counts the parameters of one block of GPT-2 small, a pre-norm block with layer normalisation and a
+feed-forward layer of width $4d$. It is the reference against which the gated layers of the next unit are compared.
+
+::: {#exm-res-stream-gpt2-block}
+#### Parameters of a GPT-2 block
+
+With $d = 768$ and $d_{\text{ff}} = 4d = 3072$ [@raschkaBuildLargeLanguage2025, Sec. 4.3]: the query, key, value and
+output projections have $4d^2 = 2\,359\,296$ weights and $4d$ biases; the feed-forward layer has $2 d d_{\text{ff}} = 8d^2 =
+4\,718\,592$ weights and $d_{\text{ff}} + d = 5d$ biases; the two layer normalisations have $4d$ parameters. In total $12d^2 +
+13d = 7\,087\,872$ parameters per block, and $85\,054\,464$ for the twelve blocks.
+:::
+
+The last example uses the residual stream to read a prediction. When the final normalisation is an RMS normalisation, the
+logits are an exact sum of contributions of the individual writes, up to one common factor.
+
+::: {#exm-res-stream-logit-attribution}
+#### Logits as a sum over writes
+
+Let the output layer be a matrix $\mathbf W_{\mathrm U} \in \mathbb R^{V \times d}$ and $\mathrm N^{(\mathrm f)}$ an RMS
+normalisation with gain $\mathbf g$ and $\varepsilon = 0$. By @eq-res-stream-sum the logits $\mathbf z_t = \mathbf
+W_{\mathrm U}\,\mathrm N^{(\mathrm f)}(\mathbf h_t^{(D)})$ are
+$$\mathbf z_t = \frac{1}{\operatorname{rms}(\mathbf h_t^{(D)})}\Big(\mathbf W_{\mathrm U}\operatorname{diag}(\mathbf g)\,\mathbf
+h_t^{(0)} + \sum_{l=1}^{D}\mathbf W_{\mathrm U}\operatorname{diag}(\mathbf g)\big(\mathbf a_t^{(l)} + \mathbf
+m_t^{(l)}\big)\Big).$$
+Each write contributes a vector of logits, all divided by the same scalar. With layer normalisation the same holds after
+centring each write, since $\mathbf P$ is linear.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise asks the reader to recognise the placement from code. It is a direct application of the definition
+to two orders of the same operations.
+
+::: {#exr-res-stream-classify}
+#### Recognising the placement
+
+Classify each forward pass as pre-norm or post-norm: (a) `y = x + att(norm1(x)); out = y + ff(norm2(y))`; (b) `y =
+norm1(x + att(x)); out = norm2(y + ff(y))`; (c) Raschka's `TransformerBlock.forward` [@raschkaBuildLargeLanguage2025,
+Listing 4.6], which sets `shortcut = x`, applies `norm1`, `att` and dropout to `x`, and adds `shortcut`, then repeats with
+`norm2` and `ff`.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+(a) Pre-norm: each sublayer reads a normalised copy and its output is added to the unnormalised input. (b) Post-norm: the
+normalisation is applied to the sum. (c) Pre-norm, the same as (a) with dropout applied to each write before it is
+added; dropout is the identity at inference.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the architecture summary of GPT-2 and of SmolLM2-135M, including the normalisation type
+and its position relative to the residual addition.
+:::
+::::
+:::
+
+The second exercise counts the components of a pre-norm and a post-norm model with $D$ blocks. The counts are used in
+the examples on parameters.
+
+::: {#exr-res-stream-counts}
+#### Counting writes and normalisations
+
+How many writes does the residual stream of a pre-norm model with $D$ blocks receive, and how many normalisation layers
+does the model have? How many normalisation layers does a post-norm model with $D$ blocks have?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Each block writes twice, so $2D$ writes, on top of the embedding: $61$ terms in @eq-res-stream-sum for $D = 30$. The
+pre-norm model has two normalisations per block and the final one, $2D + 1$; the post-norm model has $2D$, the last of
+which plays the role of the final normalisation.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: counts the normalisation layers in the architecture summary of SmolLM2-135M, which should give 61.
+:::
+::::
+:::
+
+The third exercise completes @exm-res-stream-zero-writes by computing the derivative of a post-norm model whose
+sublayers write nothing. It uses the Jacobian formula of @prp-res-normalisation-invariances.
+
+::: {#exr-res-stream-post-norm-zero}
+#### The derivative of a post-norm model with zero sublayers
+
+With $\mathrm N = \mathrm{LN}_0$, $d \ge 3$ and every sublayer identically zero, show that $\partial\mathbf
+h_t^{(D)}/\partial\mathbf h_t^{(0)} = \mathbf J_{\mathrm{LN}}(\mathbf h_t^{(0)})$ for every $D \ge 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Here $\mathbf h^{(D)} = \mathrm N^{\circ 2D}(\mathbf h^{(0)})$, so by the chain rule the Jacobian is $\mathbf J(\mathbf
+y)^{2D-1}\mathbf J(\mathbf x)$, where $\mathbf x = \mathbf h^{(0)}$ and $\mathbf y = \mathrm N(\mathbf x)$, since every
+later normalisation acts on $\mathbf y$ by idempotence. By @eq-res-norm-jacobians, $\mathbf J(\mathbf x) =
+\sigma(\mathbf x)^{-1}\mathbf Q$ with $\mathbf Q = \mathbf I - \hat{\mathbf y}\hat{\mathbf y}^\top - \frac1d\mathbf 1\mathbf 1^\top$,
+and since $\mathbf P\mathbf y = \mathbf y$ points along $\hat{\mathbf y}$ and $\sigma(\mathbf y) = 1$, $\mathbf J(\mathbf y)
+= \mathbf Q$. As $\mathbf Q$ is a projection, $\mathbf Q^{2D-1}\sigma(\mathbf x)^{-1}\mathbf Q = \sigma(\mathbf x)^{-1}\mathbf
+Q = \mathbf J(\mathbf x)$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a tiny post-norm model whose output projections are zero and compares the Jacobian of its
+last hidden state with respect to the embedding with that of a single layer normalisation.
+:::
+::::
+:::
+
+The fourth exercise generalises @exm-res-stream-gpt2-block to any width. The formula is the one used to compare
+feed-forward variants in the last unit.
+
+::: {#exr-res-stream-block-parameters}
+#### Parameters of a block with biases
+
+Show that a pre-norm block with multi-head attention of width $d$ (query, key, value and output projections, each with
+bias), a feed-forward layer of width $4d$ with biases, and two layer normalisations has $12d^2 + 13d$ parameters, and
+check the value for $d = 768$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Attention: four $d \times d$ matrices and four bias vectors, $4d^2 + 4d$. Feed-forward: $d \times 4d$ and $4d \times d$
+matrices with biases of sizes $4d$ and $d$, $8d^2 + 5d$. Normalisations: $2 \times 2d = 4d$. Total $12d^2 + 13d$; for $d =
+768$, $7\,077\,888 + 9\,984 = 7\,087\,872$. The quadratic term is $99.86\%$ of the total.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the parameter count of one block of GPT-2 from its architecture summary, which should be
+7 087 872.
+:::
+::::
+:::
+
+The fifth exercise proves the path expansion of @exm-res-stream-paths for any number of linear blocks. It is the exact
+form of Bishop's ensemble reading of residual networks.
+
+::: {#exr-res-stream-path-expansion}
+#### The path expansion
+
+Show that $(\mathbf I + \mathbf A_D)\cdots(\mathbf I + \mathbf A_1) = \sum_{S \subseteq \{1, \dots, D\}} \mathbf A_S$, where
+$\mathbf A_S$ is the product of the $\mathbf A_l$, $l \in S$, in decreasing order of $l$ (and $\mathbf A_\emptyset = \mathbf
+I$), and that exactly $\binom{D}{k}$ terms have length $k$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Induction on $D$. For $D = 1$ the sum is $\mathbf I + \mathbf A_1$. If the identity holds for $D - 1$, then $(\mathbf I +
+\mathbf A_D)\sum_{S \subseteq \{1, \dots, D-1\}}\mathbf A_S = \sum_S \mathbf A_S + \sum_S \mathbf A_D\mathbf A_S$; the first sum
+runs over the subsets of $\{1, \dots, D\}$ without $D$, the second over those with $D$, and $\mathbf A_D\mathbf A_S$ keeps
+the decreasing order. The terms of length $k$ correspond to the subsets of size $k$, of which there are $\binom Dk$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: compares the product of three random matrices $\mathbf I + \mathbf A_l$ with the sum of the eight
+path products and prints the largest difference.
+:::
+::::
+:::
+
+The sixth exercise bounds how far a stack of residual blocks can be from the identity. It quantifies the remark that
+small writes leave the stream almost unchanged.
+
+::: {#exr-res-stream-near-identity}
+#### Distance from the identity
+
+With $\|\mathbf A_l\|_2 \le a$ for all $l$, show that $\|(\mathbf I + \mathbf A_D)\cdots(\mathbf I + \mathbf A_1) - \mathbf
+I\|_2 \le (1 + a)^D - 1$, and evaluate the bound for $D = 12$ and $a = 0.05$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By @exr-res-stream-path-expansion the difference is $\sum_{S \ne \emptyset}\mathbf A_S$, and $\|\mathbf A_S\|_2 \le
+a^{|S|}$ by submultiplicativity. So the norm is at most $\sum_{k=1}^D\binom Dk a^k = (1 + a)^D - 1$. For $D = 12$, $a =
+0.05$ this is $1.05^{12} - 1 = 0.796$: twelve blocks that each change the stream by at most $5\%$ can together change it
+by almost $80\%$, but no more.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: draws twelve random matrices of spectral norm 0.05, multiplies the factors and prints the
+spectral norm of the product minus the identity next to the bound 0.796.
+:::
+::::
+:::
+
+The seventh exercise connects the size of the residual stream to the Jacobian of one pre-norm block. It shows that a
+large stream makes each block close to the identity, which the growth theorem below will make quantitative.
+
+::: {#exr-res-stream-large-stream}
+#### A large stream makes a block nearly the identity
+
+For $\mathbf h' = \mathbf h + \mathbf F(\mathrm{RMS}_0(\mathbf h))$ with $\|\mathbf J_{\mathbf F}\|_2 \le L$ everywhere,
+show that every singular value of $\partial\mathbf h'/\partial\mathbf h$ lies in $[1 - L/\operatorname{rms}(\mathbf h), 1 +
+L/\operatorname{rms}(\mathbf h)]$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By @exm-res-stream-jacobian the Jacobian is $\mathbf I + \mathbf E$ with $\mathbf E = \mathbf J_{\mathbf F}\mathbf
+J_{\mathrm{RMS}}(\mathbf h)$, and $\|\mathbf E\|_2 \le L/\operatorname{rms}(\mathbf h)$ by @prp-res-normalisation-invariances.
+For a unit vector $\mathbf v$, $\|(\mathbf I + \mathbf E)\mathbf v\|_2$ lies between $1 - \|\mathbf E\|_2$ and $1 +
+\|\mathbf E\|_2$ by the triangle inequality, and the singular values are the extreme values of this quantity over
+subspaces (Courant-Fischer), so they lie in the same interval. If $\operatorname{rms}(\mathbf h)$ grows with depth, later
+blocks become closer and closer to the identity.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the residual stream of SmolLM2-135M on a sentence and prints the root mean square of
+$\mathbf h_t^{(l)}$ for each layer $l$, to see how it grows with depth.
+:::
+::::
+:::
+
+A common initialisation sets the last matrix of every sublayer to zero, so that each block starts as the identity. The
+eighth exercise computes the gradients those matrices receive at that point.
+
+::: {#exr-res-stream-zero-init}
+#### Gradients at a zero initialisation
+
+In a pre-norm model at one position, let the write of each sublayer be $\mathbf A_l\mathbf f_l$, where $\mathbf f_l$ is
+the sublayer's output before its last matrix $\mathbf A_l$, and let all $\mathbf A_l = \mathbf 0$. For a loss $\ell$ of
+$\mathbf y = \mathrm N^{(\mathrm f)}(\mathbf h^{(D)})$, show that $\partial\ell/\partial\mathbf A_l = \boldsymbol\delta\,
+\mathbf f_l^\top$ with the same vector $\boldsymbol\delta = \mathbf J_{\mathrm N^{(\mathrm f)}}(\mathbf h^{(0)})^\top
+\partial\ell/\partial\mathbf y$ for every $l$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With all $\mathbf A_k = \mathbf 0$, every $\mathbf h^{(k)}$ equals $\mathbf h^{(0)}$, so $\mathbf f_l$ is evaluated at
+$\mathrm N(\mathbf h^{(0)})$. The matrix $\mathbf A_l$ enters $\mathbf h^{(D)}$ through the term $\mathbf A_l\mathbf f_l$
+of @eq-res-stream-sum and, through later blocks, via terms $\mathbf A_k(\cdots)$ with $k > l$, which vanish together with
+their derivatives at $\mathbf A_k = \mathbf 0$. So $\partial h_i^{(D)}/\partial (A_l)_{pq} = \delta_{ip}(f_l)_q$, and by
+the chain rule $\partial\ell/\partial\mathbf A_l = \mathbf J_{\mathrm N^{(\mathrm f)}}(\mathbf h^{(D)})^\top(\partial\ell/\partial
+\mathbf y)\,\mathbf f_l^\top$ with $\mathbf h^{(D)} = \mathbf h^{(0)}$. Every block receives the same backpropagated
+vector: the residual stream delivers the output gradient to all depths at once.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: initialises a tiny pre-norm model with zero output projections, computes the gradients of a
+next-token loss with respect to them, and checks that they share the same left factor.
+:::
+::::
+:::
+
+The ninth exercise proves the decomposition of @exm-res-stream-logit-attribution with layer normalisation, where the
+centring has to be carried along. It is the identity behind reading a prediction write by write.
+
+::: {#exr-res-stream-logit-ln}
+#### Logits as a sum over writes with layer normalisation
+
+Let $\mathrm N^{(\mathrm f)}$ be a layer normalisation with gain $\mathbf g$, bias $\mathbf b$ and $\varepsilon = 0$. Show
+that
+$$\mathbf W_{\mathrm U}\mathrm N^{(\mathrm f)}(\mathbf h_t^{(D)}) = \mathbf W_{\mathrm U}\mathbf b +
+\frac{1}{\sigma(\mathbf h_t^{(D)})}\Big(\mathbf W_{\mathrm U}\operatorname{diag}(\mathbf g)\mathbf P\mathbf h_t^{(0)} +
+\sum_{l=1}^D \mathbf W_{\mathrm U}\operatorname{diag}(\mathbf g)\mathbf P\big(\mathbf a_t^{(l)} + \mathbf
+m_t^{(l)}\big)\Big).$$
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By @eq-res-layer-norm with $\varepsilon = 0$, $\mathrm N^{(\mathrm f)}(\mathbf h) = \operatorname{diag}(\mathbf g)\mathbf
+P\mathbf h/\sigma(\mathbf h) + \mathbf b$. Substitute @eq-res-stream-sum for $\mathbf h = \mathbf h_t^{(D)}$ and use the
+linearity of $\mathbf P$, $\operatorname{diag}(\mathbf g)$ and $\mathbf W_{\mathrm U}$. Only $\sigma(\mathbf h_t^{(D)})$
+couples the writes, and it is a single positive number per position.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: decomposes the logits of GPT-2 at the last position of a sentence into the contributions of the
+embedding and the 24 writes, and checks that their sum reproduces the logits.
+:::
+::::
+:::
+
+The last exercise derives the backward counterpart of @eq-res-stream-sum. It shows that the gradient at every depth
+contains the gradient at the top as one exact summand.
+
+::: {#exr-res-stream-gradient-highway}
+#### The gradient at every depth
+
+At one position, let $\mathbf h^{(k)} = \mathbf h^{(k-1)} + \mathbf w_k(\mathbf h^{(k-1)})$ for $k = 1, \dots, D$, with
+differentiable writes $\mathbf w_k$, and let $\ell$ depend on $\mathbf h^{(D)}$. Show that for every $l < D$
+$$\frac{\partial\ell}{\partial\mathbf h^{(l)}} = \frac{\partial\ell}{\partial\mathbf h^{(D)}} + \sum_{k=l+1}^{D}\mathbf
+J_{\mathbf w_k}(\mathbf h^{(k-1)})^\top\frac{\partial\ell}{\partial\mathbf h^{(k)}}.$$
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Backward induction on $l$. For $l = D - 1$, the chain rule through $\mathbf h^{(D)} = \mathbf h^{(D-1)} + \mathbf
+w_D(\mathbf h^{(D-1)})$ gives $\partial\ell/\partial\mathbf h^{(D-1)} = (\mathbf I + \mathbf J_{\mathbf w_D})^\top
+\partial\ell/\partial\mathbf h^{(D)}$, which is the formula. If it holds for $l$, then $\partial\ell/\partial\mathbf
+h^{(l-1)} = \partial\ell/\partial\mathbf h^{(l)} + \mathbf J_{\mathbf w_l}(\mathbf h^{(l-1)})^\top\partial\ell/\partial\mathbf
+h^{(l)}$; substituting the formula for $\partial\ell/\partial\mathbf h^{(l)}$ in the first term gives the formula for
+$l - 1$. In a post-norm model the corresponding recursion multiplies by a normalisation Jacobian at every step, and the
+summand $\partial\ell/\partial\mathbf h^{(D)}$ does not survive unchanged.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: computes the gradient of a loss with respect to every hidden state of a tiny pre-norm model and
+checks the identity at each depth.
+:::
+::::
+:::
+::::
+
+The examples leave a question open: how large does the residual stream become, and what does its size do to the
+gradients? Xiong et al. answer it at initialisation, in a simplified model in which the attention weights are uniform
+[@xiongLayerNormalizationTransformer2020, Sec. 3.3]. Their Lemma 2 says that the expected squared norm of the residual
+stream grows linearly with depth in a pre-norm model and stays constant in a post-norm model; their Theorem 1 says that
+the gradient of the last feed-forward matrix is therefore smaller by a factor of order $\sqrt D$ in the pre-norm model.
+They explain by this why a post-norm transformer needs a learning-rate warm-up and a pre-norm one does not. The theorem
+below states their setting with a general feed-forward width, proves the norm growth with their argument, and replaces
+their entrywise gradient estimate by an exact rank-one identity.
+
+:::: {.statement-box}
+::: {#thm-res-pre-norm-growth}
+#### Growth of the residual stream at initialisation
+
+Assume the following model of a network at initialisation, for positions $t = 1, \dots, n$ and blocks $l = 1, \dots, D$.
+
+- The embeddings $\mathbf h_t^{(0)}$ are random with $\mathbb E\|\mathbf h_t^{(0)}\|_2^2 = d$.
+- Each block has matrices $\mathbf W_V^{(l)} \in \mathbb R^{d\times d}$, $\mathbf W_1^{(l)} \in \mathbb R^{d_{\text{ff}}\times d}$
+  and $\mathbf W_2^{(l)} \in \mathbb R^{d\times d_{\text{ff}}}$ with independent entries of laws $\mathcal N(0, 1/d)$,
+  $\mathcal N(0, 1/d)$ and $\mathcal N(0, 1/d_{\text{ff}})$, independent across blocks and of the embeddings.
+- Every normalisation is the standard form $\mathrm N \in \{\mathrm{LN}_0, \mathrm{RMS}_0\}$, extended to the null set where it is
+  undefined by any fixed vector of norm $\sqrt d$.
+- Attention has a single head whose query and key matrices are zero, so that its causal weights are uniform, $1/t$ on
+  positions $j \le t$, and its value and output matrices are merged into $\mathbf W_V^{(l)}$; the feed-forward layer is
+  $\mathbf x \mapsto \mathbf W_2^{(l)}\operatorname{ReLU}(\mathbf W_1^{(l)}\mathbf x)$; there are no biases.
+
+Then the following hold.
+
+1. *Pre-norm.* In the pre-norm model of @def-res-pre-norm-block, for all $t$ and $l$,
+   $$\Big(1 + \frac l2\Big)d \le \mathbb E\|\mathbf h_t^{(l)}\|_2^2 \le \Big(1 + \frac{3l}2\Big)d,$$ {#eq-res-growth-bounds}
+   with equality on the right for $t = 1$.
+2. *Post-norm.* In the post-norm model, let $\mathbf v_t^{(l)} = \mathbf h_t^{(l-\frac12)} + \mathrm{FFN}^{(l)}(\mathbf
+   h_t^{(l-\frac12)})$ be the input of the second normalisation of block $l$. Then $\mathbb E\|\mathbf v_t^{(l)}\|_2^2 =
+   \frac32 d$ for all $t$ and all $l \ge 1$.
+3. *Gradient of the last block.* Let $\ell$ be a differentiable loss of the output $\mathbf y_t = \mathrm N(\mathbf
+   h_t^{(D)})$ of the pre-norm model at one position $t$, and $\mathbf r_t = \operatorname{ReLU}(\mathbf W_1^{(D)}\mathrm
+   N(\mathbf h_t^{(D-\frac12)}))$. Then
+   $$\frac{\partial\ell}{\partial\mathbf W_2^{(D)}} = \mathbf J_{\mathrm N}(\mathbf h_t^{(D)})^\top\frac{\partial\ell}{\partial
+   \mathbf y_t}\,\mathbf r_t^\top, \qquad \Big\|\frac{\partial\ell}{\partial\mathbf W_2^{(D)}}\Big\|_F \le
+   \frac{\|\partial\ell/\partial\mathbf y_t\|_2\, \|\mathbf r_t\|_2}{s(\mathbf h_t^{(D)})},$$ {#eq-res-last-gradient}
+   where $s = \operatorname{rms}$ for $\mathrm{RMS}_0$ and $s = \sigma$ for $\mathrm{LN}_0$ (with $d \ge 3$), and $\mathbb
+   E\|\mathbf r_t\|_2^2 = d_{\text{ff}}/2$. The same holds for the post-norm model, whose output is $\mathbf h_t^{(D)} =
+   \mathrm N(\mathbf v_t^{(D)})$, with $\mathbf v_t^{(D)}$ in place of $\mathbf h_t^{(D)}$.
+:::
+
+::::
+
+Two facts about Gaussian matrices carry the proof; both are proved in the exercises. If $\mathbf W \in \mathbb R^{p\times
+q}$ has independent $\mathcal N(0, s^2)$ entries and $\mathbf x, \mathbf z$ are random vectors independent of $\mathbf W$
+with finite second moments, then
+$$\mathbb E\big[\|\mathbf W\mathbf x\|_2^2 \,\big|\, \mathbf x\big] = p s^2\|\mathbf x\|_2^2, \qquad \mathbb E\big[\mathbf
+z^\top\mathbf W\mathbf x\big] = 0,$$ {#eq-res-gaussian-facts}
+and, given $\mathbf x$, the vector $\mathbf W\mathbf x$ is Gaussian with law $\mathcal N(\mathbf 0, s^2\|\mathbf x\|_2^2
+\mathbf I_p)$. And if $\mathbf u \sim \mathcal N(\mathbf 0, \tau^2\mathbf I_p)$ then $\mathbb E\|\operatorname{ReLU}(\mathbf
+u)\|_2^2 = p\tau^2/2$ [@xiongLayerNormalizationTransformer2020, Lemma 1].
+
+*Proof.* Throughout, $\|\mathrm N(\mathbf x)\|_2 = \sqrt d$ for every $\mathbf x$, by @prp-res-normalisation-invariances
+and the convention on the null set.
+
+(1) Fix $l \ge 1$ and let $\mathcal F$ be generated by the embeddings and the matrices of blocks $1, \dots, l - 1$, so that
+every $\mathbf h_j^{(l-1)}$ is $\mathcal F$-measurable and the matrices of block $l$ are independent of $\mathcal F$. The
+attention write is $\mathbf a_t^{(l)} = \mathbf W_V^{(l)}\mathbf c_t$ with $\mathbf c_t = \frac1t\sum_{j\le t}\mathrm N(\mathbf
+h_j^{(l-1)})$, and by the triangle inequality $0 \le \|\mathbf c_t\|_2 \le \frac1t\sum_{j\le t}\|\mathrm N(\mathbf
+h_j^{(l-1)})\|_2 = \sqrt d$. Expanding the square,
+$$\mathbb E\|\mathbf h_t^{(l-\frac12)}\|_2^2 = \mathbb E\|\mathbf h_t^{(l-1)}\|_2^2 + \mathbb E\|\mathbf W_V^{(l)}\mathbf
+c_t\|_2^2 + 2\,\mathbb E\big[\mathbf h_t^{(l-1)\top}\mathbf W_V^{(l)}\mathbf c_t\big].$$
+By @eq-res-gaussian-facts with $p = d$, $s^2 = 1/d$, the middle term is $\mathbb E\|\mathbf c_t\|_2^2 \in [0, d]$ and the
+last term is $0$, because $\mathbf h_t^{(l-1)}$ and $\mathbf c_t$ are $\mathcal F$-measurable. Hence
+$$\mathbb E\|\mathbf h_t^{(l-1)}\|_2^2 \le \mathbb E\|\mathbf h_t^{(l-\frac12)}\|_2^2 \le \mathbb E\|\mathbf
+h_t^{(l-1)}\|_2^2 + d.$$
+For $t = 1$, $\mathbf c_1 = \mathrm N(\mathbf h_1^{(l-1)})$ has squared norm exactly $d$ and the right inequality is an
+equality. Next, let $\mathcal G$ be generated by $\mathcal F$ and $\mathbf W_V^{(l)}$, and let $\mathbf u_t = \mathrm N(\mathbf
+h_t^{(l-\frac12)})$, which is $\mathcal G$-measurable with $\|\mathbf u_t\|_2^2 = d$. Given $\mathcal G$, $\mathbf
+W_1^{(l)}\mathbf u_t \sim \mathcal N(\mathbf 0, \frac1d\|\mathbf u_t\|_2^2\mathbf I_{d_{\text{ff}}}) = \mathcal N(\mathbf 0,
+\mathbf I_{d_{\text{ff}}})$, so $\mathbf r_t = \operatorname{ReLU}(\mathbf W_1^{(l)}\mathbf u_t)$ has $\mathbb E\|\mathbf
+r_t\|_2^2 = d_{\text{ff}}/2$. The feed-forward write is $\mathbf m_t^{(l)} = \mathbf W_2^{(l)}\mathbf r_t$, with $\mathbf
+W_2^{(l)}$ independent of $(\mathbf h_t^{(l-\frac12)}, \mathbf r_t)$, so by @eq-res-gaussian-facts with $p = d$, $s^2 =
+1/d_{\text{ff}}$,
+$$\mathbb E\|\mathbf h_t^{(l)}\|_2^2 = \mathbb E\|\mathbf h_t^{(l-\frac12)}\|_2^2 + \frac{d}{d_{\text{ff}}}\,\mathbb
+E\|\mathbf r_t\|_2^2 + 0 = \mathbb E\|\mathbf h_t^{(l-\frac12)}\|_2^2 + \frac d2.$$
+Combining the two steps, each block adds between $\frac d2$ and $\frac{3d}2$ to the expected squared norm, exactly
+$\frac{3d}{2}$ at $t = 1$, and @eq-res-growth-bounds follows by induction from $\mathbb E\|\mathbf h_t^{(0)}\|_2^2 = d$.
+
+(2) In the post-norm model $\mathbf h_t^{(l-\frac12)} = \mathrm N(\cdot)$ has squared norm $d$, and $\mathbf v_t^{(l)} =
+\mathbf h_t^{(l-\frac12)} + \mathbf W_2^{(l)}\operatorname{ReLU}(\mathbf W_1^{(l)}\mathbf h_t^{(l-\frac12)})$. The second
+step of (1), with $\mathbf u_t = \mathbf h_t^{(l-\frac12)}$, gives $\mathbb E\|\mathbf v_t^{(l)}\|_2^2 = d + \frac d2$,
+whatever happened in earlier blocks.
+
+(3) The matrix $\mathbf W_2^{(D)}$ enters $\mathbf y_t$ only through $\mathbf h_t^{(D)} = \mathbf h_t^{(D-\frac12)} + \mathbf
+W_2^{(D)}\mathbf r_t$, where neither $\mathbf h_t^{(D-\frac12)}$ nor $\mathbf r_t$ depends on $\mathbf W_2^{(D)}$. So
+$\partial h_{t,i}^{(D)}/\partial(W_2^{(D)})_{pq} = \delta_{ip}\, r_{t,q}$, and with $\boldsymbol\delta = \mathbf J_{\mathrm
+N}(\mathbf h_t^{(D)})^\top\partial\ell/\partial\mathbf y_t = \partial\ell/\partial\mathbf h_t^{(D)}$ the chain rule gives
+$\partial\ell/\partial(W_2^{(D)})_{pq} = \delta_p r_{t,q}$, the rank-one matrix $\boldsymbol\delta\mathbf r_t^\top$. Its
+Frobenius norm is $(\sum_{p,q}\delta_p^2 r_{t,q}^2)^{1/2} = \|\boldsymbol\delta\|_2\|\mathbf r_t\|_2$, and $\|\boldsymbol\delta\|_2
+\le \|\mathbf J_{\mathrm N}(\mathbf h_t^{(D)})\|_2\,\|\partial\ell/\partial\mathbf y_t\|_2 = \|\partial\ell/\partial\mathbf
+y_t\|_2/s(\mathbf h_t^{(D)})$ by @prp-res-normalisation-invariances. The value of $\mathbb E\|\mathbf r_t\|_2^2$ was
+computed in (1). For the post-norm model the same computation applies with $\mathbf h_t^{(D)} = \mathrm N(\mathbf
+v_t^{(D)})$ and $\mathbf v_t^{(D)} = \mathbf h_t^{(D-\frac12)} + \mathbf W_2^{(D)}\mathbf r_t$. $\square$
+
+The three items combine as follows. With RMS normalisation, $s(\mathbf h) = \|\mathbf h\|_2/\sqrt d$, so the bound in
+@eq-res-last-gradient is $\|\partial\ell/\partial\mathbf y_t\|_2\, \|\mathbf r_t\|_2\sqrt d/\|\mathbf h_t^{(D)}\|_2$. If
+the squared norms are close to their expectations, which Xiong et al. assume as a concentration property and check
+empirically [@xiongLayerNormalizationTransformer2020, Def. 1 and Sec. 3.4], then $\|\mathbf r_t\|_2 \approx
+\sqrt{d_{\text{ff}}/2}$, $\|\mathbf h_t^{(D)}\|_2 \ge \sqrt{(1 + D/2)d}$ approximately in the pre-norm model, and $\|\mathbf
+v_t^{(D)}\|_2 \approx \sqrt{3d/2}$ in the post-norm model. The bound on the gradient is then about
+$\|\partial\ell/\partial\mathbf y_t\|_2\sqrt{d_{\text{ff}}/(2 + D)}$ for pre-norm and $\|\partial\ell/\partial\mathbf
+y_t\|_2\sqrt{d_{\text{ff}}/3}$ for post-norm: the same order in $d$, but smaller by the factor $\sqrt{3/(2 + D)}$ in the
+pre-norm model. This is the content of Xiong et al.'s Theorem 1, whose bounds are $O(d\sqrt{\ln d})$ and $O(d\sqrt{\ln
+d/D})$; their proof bounds each entry of the gradient separately and loses a factor $\sqrt d$ that the rank-one form
+keeps, as the last exercise below shows. The theorem is about the model at initialisation; the authors' wider claims, that
+post-norm gradients also grow towards the output layer and that pre-norm transformers can be trained without warm-up,
+rest on further approximations and on experiments [@xiongLayerNormalizationTransformer2020, Secs. 3.3-4].
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example evaluates @eq-res-growth-bounds after one block. It shows the size of the interval and where each end
+comes from.
+
+::: {#exm-res-growth-one-block}
+#### After one block
+
+For $l = 1$, $1.5d \le \mathbb E\|\mathbf h_t^{(1)}\|_2^2 \le 2.5d$. The feed-forward write always contributes $d/2$. The
+attention write contributes $\mathbb E\|\mathbf c_t\|_2^2$, the squared norm of an average of $t$ vectors of norm $\sqrt
+d$: $d$ when they all point the same way, which is forced for $t = 1$, and close to $0$ when they nearly cancel.
+:::
+
+The upper bound of item 1 is attained at the first position, where causal attention can only read the token itself.
+The second example gives the exact values there.
+
+::: {#exm-res-growth-first-position}
+#### The first position
+
+At $t = 1$, $\mathbb E\|\mathbf h_1^{(l)}\|_2^2 = (1 + 3l/2)d$ exactly: $2.5d, 4d, 5.5d, \dots$. With $d = 768$ and $l = 12$
+this is $19d = 14\,592$, a root mean square of $\sqrt{19} = 4.36$ against $1$ for the embedding.
+:::
+
+The feed-forward write has the same expected size in every block, by the computation with the ReLU. The third example
+evaluates it at a realistic width and explains where the factor $1/2$ comes from.
+
+::: {#exm-res-growth-relu}
+#### The feed-forward write
+
+With $d = 576$ and $d_{\text{ff}} = 1536$, $\mathbf W_1\mathbf u_t$ has $1536$ independent standard normal coordinates, of
+which on average half are positive; $\mathbb E\|\mathbf r_t\|_2^2 = 1536/2 = 768$, and $\mathbf W_2$, with variance
+$1/1536$, maps this to $\mathbb E\|\mathbf m_t\|_2^2 = 576 \cdot 768/1536 = 288 = d/2$. The factor $1/2$ is the fraction of
+the second moment of a symmetric variable that ReLU keeps.
+:::
+
+The lower bound of item 1 is approached when the normalised vectors that attention averages nearly cancel. The fourth
+example computes the attention write in the extreme case of orthogonal vectors.
+
+::: {#exm-res-growth-orthogonal}
+#### Orthogonal inputs to attention
+
+If $\mathrm N(\mathbf h_1^{(l-1)}), \dots, \mathrm N(\mathbf h_t^{(l-1)})$ are mutually orthogonal (possible for $t \le
+d$), then $\|\mathbf c_t\|_2^2 = \frac1{t^2}\sum_{j\le t}d = d/t$, and the block adds $d/t + d/2$ in expectation. At
+$t = 16$ this is $0.5625d$, close to the lower bound $0.5d$. Independent random vectors in high dimension are nearly
+orthogonal, which is why later positions grow more slowly in the figure.
+:::
+
+The bounds can be evaluated at the depth and width of SmolLM2-135M. The fifth example does so, as an order of
+magnitude for a model of that shape under the theorem's initialisation, not for the trained model.
+
+::: {#exm-res-growth-thirty-blocks}
+#### Thirty blocks
+
+For $D = 30$, $16d \le \mathbb E\|\mathbf h_t^{(30)}\|_2^2 \le 46d$, so the root mean square of the last residual-stream
+vector lies roughly between $4$ and $6.8$, against $1$ for the embeddings. In a post-norm model of the same depth the input
+of the last normalisation has $\mathbb E\|\mathbf v_t^{(30)}\|_2^2 = 1.5d$, a root mean square of $1.22$.
+:::
+
+Item 2 holds at every layer, which is what makes the post-norm gradient independent of depth. The sixth example states
+the value at the width of GPT-2 small.
+
+::: {#exm-res-growth-post-norm-value}
+#### The post-norm constant
+
+With $d = 768$, $\mathbb E\|\mathbf v_t^{(l)}\|_2^2 = 1152$ for every $l \ge 1$, and the Jacobian of the last
+normalisation has norm $1/\operatorname{rms}(\mathbf v_t^{(l)}) \approx \sqrt{2/3} = 0.82$ in every block. The input
+$\mathbf h_t^{(l-\frac12)}$ of the feed-forward write is normalised, so nothing that happened in earlier blocks reaches
+this number.
+:::
+
+The ratio of the two gradient bounds depends only on the depth. The seventh example tabulates it for common depths.
+
+::: {#exm-res-growth-ratio}
+#### How much smaller the pre-norm gradient is
+
+Under the concentration assumption, the bound of @eq-res-last-gradient for pre-norm is $\sqrt{3/(2 + D)}$ times the
+bound for post-norm: $0.61$ for $D = 6$, $0.46$ for $D = 12$, $0.34$ for $D = 24$, $0.31$ for $D = 30$ and $0.24$ for $D =
+48$. Xiong et al. measure the gradient norm of the last feed-forward matrix at initialisation in models of 6 to 14 layers,
+and find it about constant (near $1.6$) for post-norm and decreasing with size for pre-norm
+[@xiongLayerNormalizationTransformer2020, Sec. 3.4].
+:::
+
+The figure shows the theorem on a simulation of its own model, with $d = 64$, $n = 16$ positions and $24$ blocks
+averaged over $400$ draws. The eighth example reads it.
+
+::: {#exm-res-growth-figure}
+#### The theorem on a simulation
+
+The first position follows the upper line $1 + 3l/2$, the sixteenth position grows more slowly, close to the lower part
+of the band, and the input of the last post-norm normalisation stays at $1.5$. The small excess of the first curve over
+$37$ at $l = 24$ is sampling noise.
+
+![Mean squared norm of the residual stream divided by $d$, against the layer, in the theorem's model with $d = 64$ and
+$16$ positions; the grey band is the interval of the theorem. The pre-norm stream grows linearly, fastest at the first
+position, while the post-norm sum stays at $1.5$.](figures/res-stream-growth.svg){#fig-res-stream-growth width=80%}
+:::
+
+The final normalisation divides the gradient by the scale of the stream, by item 3. The ninth example evaluates the
+factor at the depth of the fifth example.
+
+::: {#exm-res-growth-final-norm-factor}
+#### The factor of the final normalisation
+
+The Jacobian of the final RMS normalisation has norm $\sqrt d/\|\mathbf h_t^{(D)}\|_2$. For $D = 30$, with the squared norm
+between $16d$ and $46d$, the factor lies between $1/\sqrt{46} = 0.15$ and $1/4 = 0.25$. Every parameter of the network
+receives its gradient through this factor, but for the parameters of earlier blocks it is compensated by the many paths
+of @exr-res-stream-gradient-highway; for the last block it is not.
+:::
+
+Xiong et al. relate the theorem to the learning-rate warm-up that post-norm transformers need. The tenth example
+summarises their experimental evidence, which the theorem explains in part.
+
+::: {#exm-res-growth-warmup}
+#### Warm-up
+
+A warm-up raises the learning rate linearly from $0$ over the first $T_{\text{warmup}}$ steps
+[@xiongLayerNormalizationTransformer2020, Sec. 3.2, Eq. 1]. Training a post-norm translation model with Adam without
+warm-up reaches a BLEU score of only $8.45$, against about $34$ with a warm-up
+of $4000$ steps. Their reading is that the large gradients of item 3 near the output make large early steps unstable, and
+that the pre-norm model, whose last-layer gradient is smaller by $\sqrt{3/(2 + D)}$, can start at the full rate; they then
+train pre-norm models without warm-up to comparable results [@xiongLayerNormalizationTransformer2020, Secs. 3.2-4].
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise evaluates the bounds of the theorem for GPT-2 small's shape. It is a direct use of
+@eq-res-growth-bounds and item 2.
+
+::: {#exr-res-growth-gpt2-shape}
+#### Bounds for twelve blocks of width 768
+
+For $D = 12$ and $d = 768$, give the interval of item 1 for $\mathbb E\|\mathbf h_t^{(12)}\|_2^2$, the exact value at
+$t = 1$, and the post-norm value of item 2.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$(1 + 6)d = 5376$ and $(1 + 18)d = 14\,592$, so $5376 \le \mathbb E\|\mathbf h_t^{(12)}\|_2^2 \le 14\,592$, with $14\,592$ at
+$t = 1$; the post-norm value is $1.5 \times 768 = 1152$. The pre-norm stream is between $4.7$ and $12.7$ times larger in
+squared norm.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: initialises a tiny pre-norm model of width 768 and depth 12 with zero query and key matrices and
+the theorem's variances, and prints the mean squared norm of the last hidden state at positions 1 and 16.
+:::
+::::
+:::
+
+The second exercise proves the moment of the ReLU of a Gaussian vector, the first ingredient of the proof. It is Xiong
+et al.'s Lemma 1 [@xiongLayerNormalizationTransformer2020, App. B].
+
+::: {#exr-res-growth-relu-lemma}
+#### The second moment of a ReLU
+
+Show that if $\mathbf u \sim \mathcal N(\mathbf 0, \tau^2\mathbf I_p)$ then $\mathbb E\|\operatorname{ReLU}(\mathbf u)\|_2^2 =
+p\tau^2/2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+By linearity it suffices to show $\mathbb E[\operatorname{ReLU}(u)^2] = \tau^2/2$ for $u \sim \mathcal N(0, \tau^2)$. Since
+$\operatorname{ReLU}(u)^2 = u^2\mathbb 1[u > 0]$ and the law of $u$ is symmetric, $\mathbb E[u^2\mathbb 1[u > 0]] = \mathbb
+E[u^2\mathbb 1[u < 0]]$; the two add up to $\mathbb E[u^2] = \tau^2$ (the event $u = 0$ has probability $0$), so each is
+$\tau^2/2$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the feed-forward hidden activations of a freshly initialised tiny model on random inputs
+and prints the mean of their squared ReLU next to half the pre-activation variance.
+:::
+::::
+:::
+
+The third exercise proves the two Gaussian facts @eq-res-gaussian-facts, the second ingredient of the proof. The
+independence assumption is where the initialisation enters.
+
+::: {#exr-res-growth-gaussian-facts}
+#### Two facts about Gaussian matrices
+
+Let $\mathbf W \in \mathbb R^{p\times q}$ have independent $\mathcal N(0, s^2)$ entries, independent of the random vectors
+$\mathbf x \in \mathbb R^q$ and $\mathbf z \in \mathbb R^p$, which have finite second moments. Show that given $\mathbf x$,
+$\mathbf W\mathbf x \sim \mathcal N(\mathbf 0, s^2\|\mathbf x\|_2^2\mathbf I_p)$, that $\mathbb E[\|\mathbf W\mathbf x\|_2^2
+\mid \mathbf x] = ps^2\|\mathbf x\|_2^2$, and that $\mathbb E[\mathbf z^\top\mathbf W\mathbf x] = 0$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Given $\mathbf x$, the coordinate $(\mathbf W\mathbf x)_i = \sum_j W_{ij}x_j$ is a linear combination of independent centred
+Gaussians, hence Gaussian with mean $0$ and variance $s^2\sum_j x_j^2$; different rows use disjoint sets of entries, so
+the coordinates are independent. Summing the $p$ variances gives the second claim. For the third, condition on
+$(\mathbf x, \mathbf z)$: $\mathbb E[\mathbf z^\top\mathbf W\mathbf x \mid \mathbf x, \mathbf z] = \sum_{i,j}z_i\mathbb
+E[W_{ij}]x_j = 0$, and the tower rule applies because $\mathbb E|\mathbf z^\top\mathbf W\mathbf x| \le (\mathbb E\|\mathbf
+z\|_2^2)^{1/2}(\mathbb E\|\mathbf W\mathbf x\|_2^2)^{1/2} < \infty$ by Cauchy-Schwarz.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: draws the value matrix of a freshly initialised tiny model many times and prints the mean squared
+norm of its product with a fixed vector, next to $p s^2\|\mathbf x\|_2^2$.
+:::
+::::
+:::
+
+The fourth exercise changes the variance of the second feed-forward matrix to the value that keeps the second moment
+of a ReLU layer, often called He initialisation. It shows how the constants of the theorem depend on this choice.
+
+::: {#exr-res-growth-he}
+#### A larger variance for the feed-forward output
+
+Replace the law of the entries of $\mathbf W_2^{(l)}$ by $\mathcal N(0, 2/d_{\text{ff}})$ and keep the rest of the
+setting. Give the new bounds of item 1 and the new value of item 2.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The feed-forward write now has $\mathbb E\|\mathbf m_t\|_2^2 = d \cdot (2/d_{\text{ff}}) \cdot d_{\text{ff}}/2 = d$, and the
+attention write is unchanged, so each block adds between $d$ and $2d$: $(1 + l)d \le \mathbb E\|\mathbf h_t^{(l)}\|_2^2 \le
+(1 + 2l)d$, with equality on the right at $t = 1$. Item 2 becomes $\mathbb E\|\mathbf v_t^{(l)}\|_2^2 = 2d$. The growth is
+still linear; only the slopes change.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: repeats the simulation of the theorem's model with the larger variance of the feed-forward output
+matrix and prints the mean squared norms at depth 12 for positions 1 and 16.
+:::
+::::
+:::
+
+The fifth exercise proves the equality case of item 1 directly. It isolates the one place in the proof where the causal
+mask matters.
+
+::: {#exr-res-growth-first-position-proof}
+#### Equality at the first position
+
+Show that $\mathbb E\|\mathbf h_1^{(l)}\|_2^2 = (1 + 3l/2)d$ for every $l$, and that with attention over all $n$ positions
+instead of a causal mask (as in Xiong et al.'s encoder) the equality can fail at $t = 1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With the causal mask, position $1$ attends only to itself, so $\mathbf c_1 = \mathrm N(\mathbf h_1^{(l-1)})$ and $\|\mathbf
+c_1\|_2^2 = d$; the attention write adds exactly $d$ in expectation and the feed-forward write $d/2$, so each block adds
+$3d/2$ and the formula follows by induction from $d$. Without the mask, $\mathbf c_1 = \frac1n\sum_{j=1}^n\mathrm N(\mathbf
+h_j^{(l-1)})$, whose squared norm is $d$ only if all the normalised vectors are equal; for $n = 2$ and orthogonal
+normalised vectors it is $d/2$, and the block adds $d$ instead of $3d/2$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: compares the mean squared norm of the last hidden state at the first position in a tiny
+initialised model with causal attention and in the same model without the causal mask.
+:::
+::::
+:::
+
+The sixth exercise computes the attention write for a given geometry of the normalised vectors. It explains the
+position dependence that the figure shows.
+
+::: {#exr-res-growth-equal-angles}
+#### Vectors at equal angles
+
+Suppose the normalised vectors $\mathrm N(\mathbf h_j^{(l-1)})$, $j \le t$, have pairwise inner products $\rho d$ with $0
+\le \rho \le 1$. Compute $\|\mathbf c_t\|_2^2$, and the expected increment of the squared norm at position $t$ in block $l$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\|\mathbf c_t\|_2^2 = \frac1{t^2}\big(\sum_j\|\mathrm N(\mathbf h_j)\|_2^2 + \sum_{i\ne j}\mathrm N(\mathbf h_i)^\top\mathrm
+N(\mathbf h_j)\big) = \frac{td + t(t - 1)\rho d}{t^2} = d\big(\rho + \frac{1 - \rho}{t}\big)$. The increment is
+$d(\rho + (1 - \rho)/t) + d/2$. It equals $3d/2$ for $\rho = 1$ or $t = 1$ and tends to $\rho d + d/2$ as $t$ grows: at
+late positions the growth rate measures how aligned the token representations are.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #21: reads the normalised inputs of the first attention layer of SmolLM2-135M on a sentence, prints
+their mean pairwise cosine $\rho$, and compares $d(\rho + (1 - \rho)/t)$ with the squared norm of the average.
+:::
+::::
+:::
+
+The seventh exercise completes the post-norm half of the theorem. It shows that the first normalisation of each block
+sees a sum whose size is bounded but not fixed.
+
+::: {#exr-res-growth-post-norm-first}
+#### The first normalisation of a post-norm block
+
+In the post-norm model, let $\mathbf u_t^{(l)} = \mathbf h_t^{(l-1)} + \mathbf W_V^{(l)}\frac1t\sum_{j\le t}\mathbf
+h_j^{(l-1)}$ be the input of the first normalisation of block $l \ge 1$. Show that $d \le \mathbb E\|\mathbf u_t^{(l)}\|_2^2
+\le 2d$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Let $\bar{\mathbf h} = \frac1t\sum_{j\le t}\mathbf h_j^{(l-1)}$. By convexity of the squared norm, $\|\bar{\mathbf
+h}\|_2^2 \le \frac1t\sum_{j\le t}\|\mathbf h_j^{(l-1)}\|_2^2$, whose expectation is $d$: for $l \ge 2$ each term is exactly $d$
+because $\mathbf h_j^{(l-1)}$ is the output of a normalisation, and for $l = 1$ each has expectation $d$ by assumption. By
+@eq-res-gaussian-facts the cross term vanishes and the middle term is $\mathbb E\|\bar{\mathbf h}\|_2^2 \in [0, d]$, while
+$\mathbb E\|\mathbf h_t^{(l-1)}\|_2^2 = d$. So $\mathbb E\|\mathbf u_t^{(l)}\|_2^2 \in [d, 2d]$, the bound used in
+@exm-res-stream-post-norm-path.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: initialises a tiny post-norm model with the theorem's variances and prints the mean squared norm
+of the input of the first normalisation in each block.
+:::
+::::
+:::
+
+A common remedy for the growth of item 1 multiplies each write by a factor that decreases with depth. The eighth exercise
+shows that a factor $1/\sqrt{2D}$ bounds the growth independently of $D$.
+
+::: {#exr-res-growth-scaled-writes}
+#### Writes scaled by the depth
+
+Multiply $\mathbf W_V^{(l)}$ and $\mathbf W_2^{(l)}$ by $1/\sqrt{2D}$ in the pre-norm model of the theorem. Show that
+$1.25d \le \mathbb E\|\mathbf h_t^{(D)}\|_2^2 \le 1.75d$ for every $D$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+Scaling a matrix by $\lambda$ multiplies the expected squared norm of its write by $\lambda^2 = 1/(2D)$ and leaves the cross
+terms zero. Each block then adds between $\frac{d/2}{2D}$ and $\frac{3d/2}{2D}$, and $D$ blocks add between $d/4$ and
+$3d/4$. Starting from $d$, the final expected squared norm lies in $[1.25d, 1.75d]$. The Jacobian of the final normalisation
+then no longer shrinks with depth, and neither does the bound of item 3.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: initialises tiny pre-norm models of depth 6, 12 and 24 with output projections scaled by
+$1/\sqrt{2D}$ and prints the mean squared norm of the last hidden state.
+:::
+::::
+:::
+
+The ninth exercise reproduces the comparison of the gradient bounds after the proof. It combines the three items with
+the concentration assumption and is the quantitative form of Xiong et al.'s Theorem 1.
+
+::: {#exr-res-growth-gradient-comparison}
+#### Comparing the gradient bounds
+
+Assume RMS normalisation, and that $\|\mathbf r_t\|_2^2$, $\|\mathbf h_t^{(D)}\|_2^2$ and $\|\mathbf v_t^{(D)}\|_2^2$ are within
+a factor $1 \pm \epsilon_0$ of their expectations, with $0 < \epsilon_0 < 1$. Show that the pre-norm bound of
+@eq-res-last-gradient is at most $\|\partial\ell/\partial\mathbf y_t\|_2\sqrt{d_{\text{ff}}/(2 + D)}\sqrt{(1 +
+\epsilon_0)/(1 - \epsilon_0)}$, and the post-norm one at least $\|\partial\ell/\partial\mathbf y_t\|_2\sqrt{d_{\text{ff}}/3}
+\sqrt{(1 - \epsilon_0)/(1 + \epsilon_0)}$; evaluate the ratio of these two numbers for $D = 12$ and $\epsilon_0 = 0.1$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+With $s = \operatorname{rms}$, the bound is $G\|\mathbf r_t\|_2\sqrt d/\|\mathbf h\|_2$ with $G = \|\partial\ell/\partial\mathbf
+y_t\|_2$. For pre-norm, $\|\mathbf r_t\|_2^2 \le (1 + \epsilon_0)d_{\text{ff}}/2$ and $\|\mathbf h_t^{(D)}\|_2^2 \ge (1 -
+\epsilon_0)(1 + D/2)d$ by item 1, so the bound is at most $G\sqrt{(1 + \epsilon_0)d_{\text{ff}}/2}\sqrt{d}/\sqrt{(1 -
+\epsilon_0)(1 + D/2)d} = G\sqrt{d_{\text{ff}}/(2 + D)}\sqrt{(1 + \epsilon_0)/(1 - \epsilon_0)}$. For post-norm,
+$\|\mathbf r_t\|_2^2 \ge (1 - \epsilon_0)d_{\text{ff}}/2$ and $\|\mathbf v_t^{(D)}\|_2^2 \le (1 + \epsilon_0)\frac32 d$ give the
+stated lower bound for the post-norm bound. The ratio is $\sqrt{3/(2 + D)}\,(1 + \epsilon_0)/(1 - \epsilon_0) = 0.463
+\times 1.222 = 0.566$ for $D = 12$: even allowing $10\%$ deviations, the pre-norm bound is less than $60\%$ of the
+post-norm one.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: initialises tiny pre-norm and post-norm models of depth 6, 12 and 24 with the theorem's variances
+and prints the Frobenius norm of the gradient of a next-token loss with respect to the last feed-forward output matrix.
+:::
+::::
+:::
+
+The last exercise compares the rank-one bound of item 3 with the entrywise bound of Xiong et al.'s proof. It shows where
+their extra factor $\sqrt d$ comes from, and reproduces their logarithm.
+
+::: {#exr-res-growth-xiong-comparison}
+#### The entrywise bound
+
+(a) Using $\mathbb P(u \ge a) \le e^{-a^2/2}$ for $u \sim \mathcal N(0, 1)$, show that with probability at least $0.99$ every
+coordinate of $\mathbf r_t$ satisfies $r_{t,q}^2 \le 2\ln(100 d_{\text{ff}})$. (b) Xiong et al. bound each entry by
+$|\partial\ell/\partial(W_2)_{pq}| \le \|\boldsymbol\delta\|_2|r_{t,q}|$ and sum the squares of the $d\,d_{\text{ff}}$
+bounds [@xiongLayerNormalizationTransformer2020, App. E]. Show that this gives $\|\partial\ell/\partial\mathbf W_2\|_F^2
+\le d\,\|\boldsymbol\delta\|_2^2\|\mathbf r_t\|_2^2$, $d$ times the exact value of item 3, and that with (a) it gives a bound
+of order $d\sqrt{\ln d}$ for post-norm when $d_{\text{ff}} = d$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+(a) Given $\mathcal G$, the coordinates $(\mathbf W_1\mathbf u_t)_q$ are independent standard normal, and $r_{t,q}^2 \ge a^2$
+only if $(\mathbf W_1\mathbf u_t)_q \ge a$. With $a^2 = 2\ln(100 d_{\text{ff}})$ each event has probability at most
+$e^{-a^2/2} = 1/(100d_{\text{ff}})$, and by the union bound over $d_{\text{ff}}$ coordinates their union has probability at
+most $0.01$. (b) Summing $\|\boldsymbol\delta\|_2^2 r_{t,q}^2$ over $p = 1, \dots, d$ and $q$ gives $d\|\boldsymbol\delta\|_2^2
+\|\mathbf r_t\|_2^2$, while the exact value is $\sum_{p,q}\delta_p^2r_{t,q}^2 = \|\boldsymbol\delta\|_2^2\|\mathbf r_t\|_2^2$:
+the entrywise bound replaces each $\delta_p^2$ by the whole $\|\boldsymbol\delta\|_2^2$. For post-norm, $\|\boldsymbol\delta\|_2
+\le G\sqrt d/\|\mathbf v_t\|_2 = O(1)$ when $\|\mathbf v_t\|_2^2$ is of order $d$ and $G = O(1)$, and by (a) $\|\mathbf
+r_t\|_2^2 \le 2d\ln(100d)$; so the entrywise bound is $O(\sqrt{d \cdot d\ln d}) = O(d\sqrt{\ln d})$, the order of Xiong et
+al.'s Theorem 1, while the rank-one form gives $O(\sqrt{d\ln d})$ from (a), and $O(\sqrt d)$ in expectation.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: draws the feed-forward hidden activations of a freshly initialised tiny model of width 576 many
+times and prints the fraction of draws in which the largest squared activation exceeds $2\ln(57\,600) = 21.9$.
+:::
+::::
+:::
+::::
+
+## Gated feed-forward layers
+
+The feed-forward sublayer of the original transformer is a two-layer network applied at each position, $\mathbf
+x \mapsto \mathbf W_2\,\phi(\mathbf W_1\mathbf x)$ (@def-sup-feedforward-network), with ReLU as $\phi$ in
+@sec-sup-transformers and GELU in GPT-2 [@raschkaBuildLargeLanguage2025, Sec. 4.3]. Shazeer tested a family of layers in
+which the hidden vector is the coordinatewise product of two linear maps of the input, one of them passed through an
+activation, the gated linear units of Dauphin et al. [@shazeerGLUVariantsImprove2020, Sec. 2]. In his experiments, at
+equal parameter count and computation, the variants with GELU and Swish activations gave the best perplexities
+[@shazeerGLUVariantsImprove2020, Sec. 3.2, Table 1]. The definition fixes the family in the notation of this chapter.
+
+:::: {.statement-box}
+::: {#def-res-gated-feed-forward}
+#### Gated feed-forward layers
+
+Let $\sigma(u) = 1/(1 + e^{-u})$ be the logistic function of a scalar $u$ (not the standard deviation
+$\sigma(\mathbf x)$ of a vector in @def-res-normalisation), $\Phi$ the standard normal distribution function, and define,
+coordinatewise on vectors, $\operatorname{GELU}(u) = u\,\Phi(u)$ and $\operatorname{SiLU}(u) = u\,\sigma(u)$ (Swish with
+parameter one).
+
+1. A **feed-forward layer** with activation $\phi$ and width $d_{\text{ff}}$ is the map $\mathrm{FFN}_\phi(\mathbf x) =
+   \mathbf W_2\,\phi(\mathbf W_1\mathbf x)$, with $\mathbf W_1 \in \mathbb R^{d_{\text{ff}}\times d}$ and $\mathbf W_2 \in
+   \mathbb R^{d\times d_{\text{ff}}}$.
+2. A **gated feed-forward layer** with activation $\phi$ and width $d_{\text{ff}}$ is the map
+   $$\mathrm{GFFN}_\phi(\mathbf x) = \mathbf W_2\big(\phi(\mathbf W\mathbf x) \odot \mathbf V\mathbf x\big),$$ {#eq-res-gated-ffn}
+   with $\mathbf W, \mathbf V \in \mathbb R^{d_{\text{ff}}\times d}$ and $\mathbf W_2 \in \mathbb R^{d\times d_{\text{ff}}}$.
+   The vector $\phi(\mathbf W\mathbf x)$ is the **gate** and $\mathbf V\mathbf x$ the **value**. The layer is called
+   **GLU** for $\phi = \sigma$, **bilinear** for $\phi(u) = u$, **ReGLU** for $\phi = \operatorname{ReLU}$, **GEGLU** for
+   $\phi = \operatorname{GELU}$ and **SwiGLU** for $\phi = \operatorname{SiLU}$.
+
+Neither layer has biases, following Shazeer's convention [@shazeerGLUVariantsImprove2020, Eqs. 2 and 6].
+:::
+
+::::
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example evaluates the smallest gated layer, with one input, one hidden unit and one output. It shows the two
+factors of @eq-res-gated-ffn as numbers.
+
+::: {#exm-res-gated-scalar}
+#### One unit
+
+With $d = d_{\text{ff}} = 1$ and $\mathbf W = \mathbf V = \mathbf W_2 = (1)$, SwiGLU maps $x$ to $\operatorname{SiLU}(x)\,x =
+x^2\sigma(x)$: at $x = 1$ it gives $\sigma(1) = 0.731$, at $x = -1$ it gives $\sigma(-1) = 0.269$, at $x = 2$ it gives
+$4\sigma(2) = 3.52$. The ungated layer $\mathrm{FFN}_{\operatorname{SiLU}}$ with the same weights gives $\operatorname{SiLU}(x)
+= 0.731$, $-0.269$ and $1.76$.
+:::
+
+The second example uses two inputs and two hidden units, so that gate and value come from different directions of the
+input. It shows the gate switching a value on and off.
+
+::: {#exm-res-gated-two}
+#### A gate that selects
+
+Let $d = d_{\text{ff}} = 2$, $\mathbf W = \begin{pmatrix} 4 & 0 \\ 0 & 4\end{pmatrix}$, $\mathbf V = \begin{pmatrix} 0 & 1 \\ 1
+& 0\end{pmatrix}$, $\mathbf W_2 = \mathbf I$ and $\phi = \sigma$ (GLU). For $\mathbf x = (1, -1)^\top$ the gate is $(\sigma(4),
+\sigma(-4)) = (0.982, 0.018)$, the value $(-1, 1)$, and the output $(-0.982, 0.018)^\top$: the second coordinate of
+$\mathbf x$ is copied, sign included, to the first output because the first coordinate is large and positive, and the
+first coordinate is almost blocked from the second output. Which input is passed on is decided by another input.
+:::
+
+The bilinear layer and ReGLU are homogeneous of degree two, unlike the ordinary feed-forward layers. The third example
+checks this, which is the simplest way to see that gating multiplies features.
+
+::: {#exm-res-gated-homogeneity}
+#### Degree two
+
+For the bilinear layer, $\mathrm{GFFN}(\alpha\mathbf x) = \mathbf W_2(\alpha\mathbf W\mathbf x \odot \alpha\mathbf V\mathbf x)
+= \alpha^2\mathrm{GFFN}(\mathbf x)$ for every $\alpha$; for ReGLU the same holds for $\alpha > 0$, since
+$\operatorname{ReLU}(\alpha u) = \alpha\operatorname{ReLU}(u)$. A ReLU feed-forward layer is homogeneous of degree one for
+$\alpha > 0$. Each hidden unit of a gated layer is a product of two functions of the input, each of degree one.
+:::
+
+The fourth example compares the two smooth activations of the definition, which are the ones most used in large
+models. They differ only in the function that multiplies $u$.
+
+::: {#exm-res-gated-activations}
+#### SiLU and GELU
+
+$\operatorname{SiLU}(u) = u\sigma(u)$ and $\operatorname{GELU}(u) = u\Phi(u)$ both multiply $u$ by a distribution function,
+logistic or normal, and both tend to $\operatorname{ReLU}(u)$ as $|u| \to \infty$. Both are negative on $(-\infty, 0)$ with a
+single minimum; for SiLU it is at $u = -1.278$, with value $-0.278$. Raschka uses the tanh approximation of GELU of the
+original GPT-2, $\frac12u(1 + \tanh(\sqrt{2/\pi}(u + 0.044715u^3)))$ [@raschkaBuildLargeLanguage2025, Sec. 4.3,
+Listing 4.3].
+:::
+
+The fifth example counts the parameters of both kinds of layer at the same width. It shows the cost that the gate adds
+before any adjustment of the width.
+
+::: {#exm-res-gated-count-same-width}
+#### Parameters at equal width
+
+$\mathrm{FFN}_\phi$ has $2dd_{\text{ff}}$ parameters, $\mathrm{GFFN}_\phi$ has $3dd_{\text{ff}}$: all the gated variants have
+"three weight matrices, as opposed to two for the original FFN" [@shazeerGLUVariantsImprove2020, Sec. 2]. At $d = 768$ and
+$d_{\text{ff}} = 3072$ these are $4\,718\,592$ and $7\,077\,888$ parameters.
+:::
+
+The sixth example reads the gated layer in a released model. SmolLM2-135M stores three matrices per feed-forward
+layer, and their shapes show which of the two forms it uses.
+
+::: {#exm-res-gated-smollm}
+#### The feed-forward layer of SmolLM2-135M
+
+Each block of SmolLM2-135M stores matrices named `gate_proj` and `up_proj` of shape $1536 \times 576$ and `down_proj` of
+shape $576 \times 1536$, and its configuration gives the activation `silu`: a SwiGLU layer, @eq-res-gated-ffn with
+$\mathbf W$, $\mathbf V$, $\mathbf W_2$ in that order, $d = 576$ and $d_{\text{ff}} = 1536$. It has $3 \times 576 \times 1536 =
+2\,654\,208$ parameters per block.
+:::
+
+Shazeer compares the layers in an encoder-decoder model of width $768$. The seventh example records the widths he uses,
+which anticipate the proposition below.
+
+::: {#exm-res-gated-shazeer-widths}
+#### Shazeer's widths
+
+The baseline feed-forward layers have $d_{\text{ff}} = 3072 = 4d$ with $d = 768$; for the gated variants "we reduce the
+hidden layer to $d_{\text{ff}} = 2048$, so as to maintain the same parameter and operation counts as the base model"
+[@shazeerGLUVariantsImprove2020, Sec. 3.1]. Indeed $2 \times 768 \times 3072 = 3 \times 768 \times 2048 = 4\,718\,592$.
+:::
+
+Gated layers can compute products of inputs exactly, which ordinary layers with ReLU cannot. The eighth example shows
+the product of two coordinates computed by one bilinear unit.
+
+::: {#exm-res-gated-product}
+#### A product in one unit
+
+With $d = 2$, $d_{\text{ff}} = 1$, $\mathbf W = (1, 0)$, $\mathbf V = (0, 1)$ and $\mathbf W_2 = (1, 0)^\top$, the bilinear
+layer maps $\mathbf x$ to $(x_1x_2, 0)^\top$. A ReLU feed-forward layer is piecewise linear and cannot equal $x_1x_2$ on any
+open set, as an exercise below proves; it can only approximate it with many units.
+:::
+
+The ninth example counts the arithmetic of one application of each layer to a token. It complements the parameter
+count of @exm-res-gated-count-same-width.
+
+::: {#exm-res-gated-flops}
+#### Operations per token
+
+A matrix-vector product with a $p \times q$ matrix costs $pq$ multiplications and $p(q - 1)$ additions, about $2pq$
+operations. $\mathrm{FFN}_\phi$ then costs about $4dd_{\text{ff}}$ operations and $d_{\text{ff}}$ evaluations of $\phi$;
+$\mathrm{GFFN}_\phi$ costs about $6dd_{\text{ff}}$ operations, $d_{\text{ff}}$ evaluations of $\phi$ and $d_{\text{ff}}$
+multiplications for the gate. In both, the matrix products dominate when $d$ is in the hundreds or more.
+:::
+
+The last example derives the gradients of a gated layer with respect to its two input matrices. They show that each
+of the two branches is trained in proportion to the other.
+
+::: {#exm-res-gated-gradients}
+#### Gradients of the two branches
+
+Let $\mathbf p = \mathbf W\mathbf x$, $\mathbf q = \mathbf V\mathbf x$, $\mathbf k = \phi(\mathbf p) \odot \mathbf q$ and
+$\boldsymbol\gamma = \mathbf W_2^\top\partial\ell/\partial\mathrm{GFFN}$, the gradient at $\mathbf k$. Then
+$$\frac{\partial\ell}{\partial\mathbf V} = \big(\boldsymbol\gamma \odot \phi(\mathbf p)\big)\mathbf x^\top, \qquad
+\frac{\partial\ell}{\partial\mathbf W} = \big(\boldsymbol\gamma \odot \phi'(\mathbf p) \odot \mathbf q\big)\mathbf
+x^\top.$$
+A hidden unit whose gate is closed, $\phi(p_i) = 0$, passes no gradient to its value row; a unit with zero value passes
+none to its gate row.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise evaluates a gated layer from the definition. It uses ReGLU, whose gate is either fully closed or
+linear.
+
+::: {#exr-res-gated-evaluate}
+#### Evaluating ReGLU
+
+Let $d = 2$, $d_{\text{ff}} = 3$, $\mathbf W = \begin{pmatrix} 1 & 0 \\ 0 & 1 \\ 1 & -1\end{pmatrix}$, $\mathbf V =
+\begin{pmatrix} 1 & 1 \\ 2 & 0 \\ 0 & 1\end{pmatrix}$, $\mathbf W_2 = \begin{pmatrix} 1 & 0 & 1 \\ 0 & 1 & -1\end{pmatrix}$.
+Compute $\mathrm{GFFN}_{\operatorname{ReLU}}(\mathbf x)$ for $\mathbf x = (2, -1)^\top$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$\mathbf W\mathbf x = (2, -1, 3)^\top$, so the gate is $(2, 0, 3)^\top$; $\mathbf V\mathbf x = (1, 4, -1)^\top$; their product
+is $(2, 0, -3)^\top$; and $\mathbf W_2$ maps it to $(2 - 3, 0 + 3)^\top = (-1, 3)^\top$. The second hidden unit has a positive
+value $4$ but a closed gate and contributes nothing.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a gated feed-forward layer of a tiny model configuration with these weights and the ReLU
+gate and applies it to $(2, -1)$.
+:::
+::::
+:::
+
+The second exercise studies the SiLU activation of SwiGLU. Its derivative and minimum are used when reading the
+gradients of @exm-res-gated-gradients.
+
+::: {#exr-res-gated-silu}
+#### The SiLU activation
+
+Show that $\operatorname{SiLU}'(u) = \sigma(u)\big(1 + u(1 - \sigma(u))\big)$, that $\operatorname{SiLU}$ has exactly one
+critical point, a minimum at some $u_* \in (-2, -1)$, and that $\operatorname{SiLU}(u) - \operatorname{ReLU}(u) \to 0$ as $|u|
+\to \infty$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\sigma' = \sigma(1 - \sigma)$, so $(u\sigma)' = \sigma + u\sigma(1 - \sigma)$. Since $\sigma > 0$, critical points solve
+$f(u) = 1 + u(1 - \sigma(u)) = 0$. For $u \ge 0$, $f(u) \ge 1$. For $u < 0$, write $1 - \sigma(u) = \sigma(-u)$ and
+$f'(u) = \sigma(-u) - u\sigma(-u)\sigma(u) > 0$, so $f$ is increasing on $(-\infty, 0)$; $f(-2) = 1 - 2\sigma(2) = -0.76$,
+$f(-1) = 1 - \sigma(1) = 0.27$, so $f$ has exactly one zero $u_* \in (-2, -1)$ (numerically $-1.278$), where $\operatorname{SiLU}'$
+changes from negative to positive. Finally $u\sigma(u) - u = -u\sigma(-u) = -u/(1 + e^{u}) \to 0$ as $u \to +\infty$, and
+$u\sigma(u) = u/(1 + e^{-u}) \to 0$ as $u \to -\infty$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: evaluates the SiLU activation of a tiny model configuration on a fine grid and prints the location
+and value of its minimum.
+:::
+::::
+:::
+
+The third exercise relates the gated variants to each other. It shows that ReGLU is the bilinear layer with a binary
+mask, so the gate's activation decides how much of the bilinear product is kept.
+
+::: {#exr-res-gated-reglu-bilinear}
+#### ReGLU as a masked bilinear layer
+
+Show that $\mathrm{GFFN}_{\operatorname{ReLU}}(\mathbf x) = \mathbf W_2\big(\mathbb 1[\mathbf W\mathbf x > 0] \odot \mathbf
+W\mathbf x \odot \mathbf V\mathbf x\big)$, where the indicator is applied coordinatewise, and that on each region where
+the signs of $\mathbf W\mathbf x$ are fixed, the layer is a quadratic form in each output coordinate.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\operatorname{ReLU}(u) = \mathbb 1[u > 0]\,u$ coordinatewise, which gives the formula. On a region where the indicator
+vector $\mathbf s$ is constant, output coordinate $i$ is $\sum_k (W_2)_{ik}s_k(\mathbf w_k^\top\mathbf x)(\mathbf v_k^\top\mathbf
+x) = \mathbf x^\top\big(\sum_k(W_2)_{ik}s_k\mathbf w_k\mathbf v_k^\top\big)\mathbf x$, with $\mathbf w_k^\top$, $\mathbf
+v_k^\top$ the rows of $\mathbf W$, $\mathbf V$: a quadratic form. The regions are the cells of an arrangement of
+$d_{\text{ff}}$ hyperplanes through the origin.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: compares the ReGLU layer of a tiny model with the masked bilinear formula on random inputs and
+prints the largest difference.
+:::
+::::
+:::
+
+The fourth exercise compares homogeneity degrees, completing @exm-res-gated-homogeneity. It shows that SwiGLU behaves
+like a bilinear layer near the origin and like ReGLU far from it.
+
+::: {#exr-res-gated-swiglu-limits}
+#### SwiGLU near zero and far away
+
+Show that $\mathrm{GFFN}_{\operatorname{SiLU}}(\alpha\mathbf x) = \frac{\alpha^2}2\,\mathrm{GFFN}_{\mathrm{id}}(\mathbf x) +
+O(\alpha^3)$ as $\alpha \to 0$, where $\mathrm{id}$ is the identity (the bilinear layer), and that
+$\mathrm{GFFN}_{\operatorname{SiLU}}(\alpha\mathbf x)/\alpha^2 \to \mathrm{GFFN}_{\operatorname{ReLU}}(\mathbf x)$ as
+$\alpha \to +\infty$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$\sigma(u) = \frac12 + \frac u4 + O(u^3)$, so $\operatorname{SiLU}(u) = \frac u2 + \frac{u^2}4 + O(u^4)$. Hence
+$\operatorname{SiLU}(\alpha\mathbf W\mathbf x) \odot \alpha\mathbf V\mathbf x = \frac{\alpha^2}2\mathbf W\mathbf x \odot \mathbf
+V\mathbf x + O(\alpha^3)$, and $\mathbf W_2$ is linear. For $\alpha \to \infty$, $\operatorname{SiLU}(\alpha u)/\alpha =
+u\sigma(\alpha u) \to \operatorname{ReLU}(u)$ for every $u$ (with value $0$ at $u = 0$), so $\operatorname{SiLU}(\alpha\mathbf
+W\mathbf x) \odot \alpha\mathbf V\mathbf x/\alpha^2 \to \operatorname{ReLU}(\mathbf W\mathbf x) \odot \mathbf V\mathbf x$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: evaluates the SwiGLU layer of a tiny model at $\alpha\mathbf x$ for $\alpha = 10^{-3}$ and $10^{3}$ and
+compares with half the bilinear layer and with ReGLU, after dividing by $\alpha^2$.
+:::
+::::
+:::
+
+The fifth exercise shows that the gated family contains the ordinary Swish layer. Tying the two input matrices turns
+the GLU into $\mathrm{FFN}_{\operatorname{SiLU}}$.
+
+::: {#exr-res-gated-tied}
+#### Tied gate and value
+
+Show that the GLU layer with $\mathbf V = \mathbf W$ is $\mathrm{FFN}_{\operatorname{SiLU}}$ with $\mathbf W_1 = \mathbf W$,
+and that the bilinear layer with $\mathbf V = \mathbf W$ is $\mathrm{FFN}_\phi$ with $\phi(u) = u^2$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+With $\mathbf p = \mathbf W\mathbf x$, the GLU hidden vector is $\sigma(\mathbf p) \odot \mathbf p = \operatorname{SiLU}(\mathbf
+p)$, and the bilinear one is $\mathbf p \odot \mathbf p$. Applying $\mathbf W_2$ gives the two ordinary layers. So a GLU layer
+of width $d_{\text{ff}}$ can represent every Swish layer of the same width, at the price of the extra matrix $\mathbf V$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: builds a GLU layer of a tiny model with tied gate and value matrices and compares it with the
+Swish feed-forward layer of the same weights on random inputs.
+:::
+::::
+:::
+
+The sixth exercise counts parameters at a width where the matched hidden size is not an integer. It prepares the
+rounding question of the proposition.
+
+::: {#exr-res-gated-count-1024}
+#### Counting at width 1024
+
+For $d = 1024$, compare the parameters of a GEGLU layer with $d_{\text{ff}} = 2731$ with those of a GELU layer with
+$d_{\text{ff}} = 4096$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+GELU: $2 \times 1024 \times 4096 = 8\,388\,608$. GEGLU: $3 \times 1024 \times 2731 = 8\,389\,632$, larger by $1024 = 3d \times
+\frac13$, the cost of rounding $8 \cdot 1024/3 = 2730.67$ up to $2731$. The relative
+difference is $0.012\%$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the parameter counts of the feed-forward layers of two tiny model configurations, one GELU
+with width 4096 and one GEGLU with width 2731, at $d = 1024$.
+:::
+::::
+:::
+
+The seventh exercise derives the gradients stated in @exm-res-gated-gradients. It is a direct application of the chain
+rule to a coordinatewise product.
+
+::: {#exr-res-gated-gradient-proof}
+#### Deriving the gradients
+
+Prove the formulas of @exm-res-gated-gradients, and give $\partial\ell/\partial\mathbf W_2$ and $\partial\ell/\partial\mathbf
+x$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$k_i = \phi(p_i)q_i$ with $p_i = \sum_j W_{ij}x_j$ and $q_i = \sum_j V_{ij}x_j$. So $\partial k_i/\partial V_{ij} =
+\phi(p_i)x_j$ and $\partial k_i/\partial W_{ij} = \phi'(p_i)q_ix_j$, and each $k_i$ depends only on row $i$ of $\mathbf W$ and
+$\mathbf V$; multiplying by $\gamma_i = \partial\ell/\partial k_i$ gives the two formulas. The output is $\mathbf
+W_2\mathbf k$, so $\partial\ell/\partial\mathbf W_2 = (\partial\ell/\partial\mathrm{GFFN})\,\mathbf k^\top$. Finally
+$\partial\ell/\partial\mathbf x = \mathbf V^\top(\boldsymbol\gamma \odot \phi(\mathbf p)) + \mathbf W^\top(\boldsymbol\gamma
+\odot \phi'(\mathbf p) \odot \mathbf q)$, the sum of the contributions of the two branches.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: computes the gradients of a squared-error loss with respect to the three matrices of a SwiGLU layer
+of a tiny model by automatic differentiation and compares them with the formulas.
+:::
+::::
+:::
+
+The eighth exercise proves the claim of @exm-res-gated-product. It is a short argument with second derivatives that
+separates the two families.
+
+::: {#exr-res-gated-product-relu}
+#### No ReLU layer computes a product
+
+Show that no feed-forward layer $\mathbf x \mapsto \mathbf W_2\operatorname{ReLU}(\mathbf W_1\mathbf x + \mathbf b_1) + \mathbf
+b_2$ from $\mathbb R^2$ to $\mathbb R$, of any width, equals $x_1x_2$ on a nonempty open set.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The function is continuous and affine on each cell of the arrangement of the lines $\mathbf w_k^\top\mathbf x + b_k = 0$,
+finitely many, so every nonempty open set $U$ contains a smaller open set $U'$ inside one cell, where the function is
+affine and its second derivative $\partial^2/\partial x_1\partial x_2$ is $0$. But $\partial^2(x_1x_2)/\partial
+x_1\partial x_2 = 1$ on $U'$, so the two functions differ there. The bilinear layer of @exm-res-gated-product computes the
+product with one unit.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: fits ReLU feed-forward layers of widths 4, 16 and 64 of a tiny model to $x_1 x_2$ on the square
+$[-1, 1]^2$ and prints the remaining mean squared error next to that of one bilinear unit.
+:::
+::::
+:::
+
+Shazeer reports held-out log-perplexities of every variant at equal parameters and computation. The ninth exercise
+converts the differences into ratios of perplexities, which is how such numbers are usually read.
+
+::: {#exr-res-gated-perplexity}
+#### Reading Shazeer's table
+
+After $524\,288$ training steps, the held-out log-perplexities are $1.677$ for the ReLU layer, $1.679$ for GELU, $1.636$
+for SwiGLU and $1.633$ for GEGLU [@shazeerGLUVariantsImprove2020, Table 1]. Compute the perplexity of SwiGLU and GEGLU
+relative to ReLU and to GELU.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Perplexity is the exponential of the log-perplexity, so ratios are exponentials of differences. SwiGLU against ReLU:
+$e^{1.636 - 1.677} = e^{-0.041} = 0.960$; GEGLU against ReLU: $e^{-0.044} = 0.957$; SwiGLU against GELU: $e^{-0.043} =
+0.958$. The gated variants reduce perplexity by about $4\%$ at equal cost; the inter-run standard deviation measured on the
+shorter runs is between $0.003$ and $0.010$ in log-perplexity, smaller than these differences.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #25: trains two tiny decoder-only models from configurations that differ only in the feed-forward layer,
+GELU of width $4d$ against SwiGLU of width $8d/3$, and prints their validation perplexities.
+:::
+::::
+:::
+
+The last exercise assembles a modern block from the parts of this section and counts its parameters. It combines
+RMS normalisation, the pre-norm placement and a SwiGLU layer.
+
+::: {#exr-res-gated-modern-block}
+#### A modern block
+
+A pre-norm block has RMS normalisations without bias, attention with query, key, value and output projections of size
+$d \times d$ without bias, and a SwiGLU layer of width $d_{\text{ff}}$ without bias. Give its parameter count, and evaluate it
+for $d = 768$ and $d_{\text{ff}} = 2048$. Compare with the block of @exm-res-stream-gpt2-block.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$4d^2 + 3dd_{\text{ff}} + 2d$. For $d = 768$, $d_{\text{ff}} = 2048$: $2\,359\,296 + 4\,718\,592 + 1536 = 7\,079\,424$, against
+$7\,087\,872$ for the GPT-2 block. The difference, $8448 = 11d$, is exactly the biases and the normalisation biases that the
+modern block drops; the $12d^2$ weights are the same.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the parameter count of one block of a tiny configuration with RMS normalisation and SwiGLU
+of width 2048 at $d = 768$.
+:::
+::::
+:::
+::::
+
+The width $d_{\text{ff}} = 2048$ in the last exercise was chosen so that the gated block has the same weights as the
+GPT-2 block with $d_{\text{ff}} = 3072$. The proposition states the rule that Shazeer applies, "we reduce the number of
+hidden units $d_{\text{ff}}$ ... by a factor of $\frac23$" [@shazeerGLUVariantsImprove2020, Sec. 2], and proves that it
+equalises parameters exactly and matrix arithmetic exactly, leaving a difference of lower order in the elementwise
+operations.
+
+:::: {.statement-box}
+::: {#prp-res-matched-width}
+#### The width that matches a gated layer to a feed-forward layer
+
+Let $\mathrm{FFN}_\phi$ have width $d_{\text{ff}}$ and $\mathrm{GFFN}_\psi$ width $d'_{\text{ff}}$, both on $\mathbb R^d$
+(@def-res-gated-feed-forward).
+
+1. They have the same number of parameters if and only if $d'_{\text{ff}} = \frac23 d_{\text{ff}}$. In particular a gated
+   layer matches the feed-forward layer of width $4d$ if and only if $d'_{\text{ff}} = \frac{8d}3$, which is an integer if
+   and only if $3$ divides $d$.
+2. At $d'_{\text{ff}} = \frac23 d_{\text{ff}}$ the matrix-vector products of the two layers use the same number of
+   multiplications, $2dd_{\text{ff}}$ per token, and the gated layer uses $\frac{d_{\text{ff}}}3$ fewer additions and
+   $\frac{d_{\text{ff}}}3$ fewer activation evaluations, and $\frac23 d_{\text{ff}}$ more multiplications for the gate.
+3. A pre-norm block with attention projections of size $d \times d$ and a gated layer of width $8d/3$ has the same
+   $12d^2$ matrix weights as one with an ordinary layer of width $4d$.
+:::
+
+::::
+
+*Proof.* (1) $\mathrm{FFN}_\phi$ has the matrices $\mathbf W_1$ and $\mathbf W_2$, $2dd_{\text{ff}}$ parameters;
+$\mathrm{GFFN}_\psi$ has $\mathbf W$, $\mathbf V$ and $\mathbf W_2$, $3dd'_{\text{ff}}$. They are equal if and only if
+$d'_{\text{ff}} = \frac23d_{\text{ff}}$, since $d > 0$. With $d_{\text{ff}} = 4d$ this is $8d/3$; as $\gcd(8, 3) = 1$, $3 \mid 8d$ if
+and only if $3 \mid d$.
+
+(2) A product of a $p \times q$ matrix with a vector takes $pq$ multiplications and $p(q - 1)$ additions. The ordinary
+layer computes two products, of sizes $d_{\text{ff}} \times d$ and $d \times d_{\text{ff}}$: $2dd_{\text{ff}}$
+multiplications and $d_{\text{ff}}(d - 1) + d(d_{\text{ff}} - 1) = 2dd_{\text{ff}} - d_{\text{ff}} - d$ additions, and it
+evaluates $\phi$ $d_{\text{ff}}$ times. The gated layer computes three products, $3dd'_{\text{ff}} = 2dd_{\text{ff}}$
+multiplications and $2d'_{\text{ff}}(d - 1) + d(d'_{\text{ff}} - 1) = 3dd'_{\text{ff}} - 2d'_{\text{ff}} - d = 2dd_{\text{ff}} -
+\frac43d_{\text{ff}} - d$ additions, then $d'_{\text{ff}} = \frac23d_{\text{ff}}$ evaluations of $\psi$ and as many
+multiplications for the product with the value. The differences are as stated.
+
+(3) The attention projections contribute $4d^2$ weights in both blocks, and by (1) the feed-forward layers contribute
+$2d \cdot 4d = 8d^2 = 3d \cdot \frac{8d}3$. $\square$
+
+So at equal parameters the gated layer has the same cost in the matrix products, which dominate, and differs by
+$O(d_{\text{ff}})$ operations, against $O(dd_{\text{ff}})$. Its hidden layer is a third narrower, so it holds fewer hidden
+activations, but each of them is a product of two learned projections.
+
+:::: {.callout-note .examples-fold collapse="true" title="Examples"}
+The first example applies item 1 to the width of Shazeer's experiments. It recovers the number quoted in
+@exm-res-gated-shazeer-widths from the proposition.
+
+::: {#exm-res-matched-768}
+#### Width 768
+
+$d = 768 = 3 \times 256$, so $8d/3 = 2048$ is an integer and matches $d_{\text{ff}} = 3072$ exactly:
+$2 \times 768 \times 3072 = 3 \times 768 \times 2048 = 4\,718\,592$ [@shazeerGLUVariantsImprove2020, Sec. 3.1].
+:::
+
+SmolLM2-135M is a second model whose width is divisible by three. The second example checks that its feed-forward width
+is exactly the matched one.
+
+::: {#exm-res-matched-smollm}
+#### Width 576
+
+For $d = 576 = 3 \times 192$, $8d/3 = 1536$, the `intermediate_size` of SmolLM2-135M's configuration. Its SwiGLU layer
+has $3 \times 576 \times 1536 = 2\,654\,208 = 8 \times 576^2$ parameters, exactly those of a GELU layer of width $4d = 2304$.
+:::
+
+When $3$ does not divide $d$, implementations round $8d/3$, usually up to a multiple of a power of two that suits the
+hardware. The third example rounds at a width that is a power of two.
+
+::: {#exm-res-matched-4096}
+#### Width 4096
+
+$8 \times 4096/3 = 10\,922.67$. Rounded up to a multiple of $256$ it becomes $11\,008 = 43 \times 256$, which has
+$11\,008/10\,922.67 = 1.0078$ times the matched parameters: $0.78\%$ more in the feed-forward layer.
+:::
+
+The rounding cost depends on the granularity. The fourth example compares two granularities at width $1024$.
+
+::: {#exm-res-matched-1024}
+#### Width 1024
+
+$8 \times 1024/3 = 2730.67$. Rounding to the nearest integer gives $2731$, with $0.012\%$ more parameters
+(@exr-res-gated-count-1024); rounding up to a multiple of $128$ gives $2816 = 22 \times 128$, with $3.1\%$ more.
+:::
+
+Item 3 holds at any width. The fifth example evaluates it at a width of a mid-sized model.
+
+::: {#exm-res-matched-block-2048}
+#### A block at width 2048
+
+At $d = 2048$ both blocks have $12d^2 = 50\,331\,648$ matrix weights: $4d^2 = 16\,777\,216$ in attention and $8d^2 =
+33\,554\,432$ in the feed-forward layer, either as two matrices of $2048 \times 8192$ or as three of $2048 \times 5461.33$, the
+latter rounded in practice.
+:::
+
+Item 2 compares the operation counts exactly. The sixth example evaluates them at width $768$.
+
+::: {#exm-res-matched-ops-768}
+#### Operations at width 768
+
+GELU layer of width $3072$: $4\,718\,592$ multiplications, $4\,718\,592 - 3840 = 4\,714\,752$ additions, $3072$ activations.
+SwiGLU layer of width $2048$: $4\,718\,592$ multiplications for the products and $2048$ for the gate, $4\,718\,592 - 4096 -
+768 = 4\,713\,728$ additions, $2048$ activations. The totals differ by less than $0.03\%$.
+:::
+
+Parameters determine the memory a layer occupies and the bytes read from memory when a token is generated alone. The
+seventh example evaluates both for SmolLM2-135M in its stored precision.
+
+::: {#exm-res-matched-memory}
+#### Memory of the feed-forward layer
+
+SmolLM2-135M's weights are stored in bfloat16, two bytes per parameter. Each SwiGLU layer occupies $2\,654\,208 \times 2 =
+5.31$ MB, the same as a GELU layer of width $2304$ would, and generating one token alone reads each of these bytes once
+per layer. At equal parameters the two layers cost the same memory and the same memory traffic.
+:::
+
+The proposition fixes parameters; a model can instead keep the width and pay for the gate. The eighth example counts
+what that costs at the block level.
+
+::: {#exm-res-matched-unmatched}
+#### Keeping the width $4d$
+
+A SwiGLU layer of width $4d$ has $12d^2$ parameters, and the block $16d^2$ instead of $12d^2$: $33\%$ more per block for the
+same width. Comparisons that do not adjust the width mix the effect of the gate with that of a larger model, which is why
+Shazeer matches parameters and operations [@shazeerGLUVariantsImprove2020, Table 1 caption].
+:::
+
+The rule $\frac23$ applies to any expansion ratio, not only to $4$. The ninth example applies it to a layer of width
+$3d$.
+
+::: {#exm-res-matched-other-ratio}
+#### Other expansion ratios
+
+An ordinary layer of width $kd$ is matched by a gated one of width $\frac{2k}3d$. For $k = 3$ this is $2d$, an integer at
+every width; for $k = 4$ it is $8d/3$; for $k = 6$ it is $4d$, so a gated layer of width $4d$ has the parameters of an
+ordinary layer of width $6d$.
+:::
+
+The last example combines the proposition with the theorem of the previous unit. In the theorem's model the feed-forward
+write has the same expected size at any width, so the matching changes nothing in the growth of the stream.
+
+::: {#exm-res-matched-growth}
+#### The matched width and the residual stream
+
+In @thm-res-pre-norm-growth the feed-forward write has $\mathbb E\|\mathbf m_t\|_2^2 = d/2$ for every $d_{\text{ff}}$,
+because the variance of $\mathbf W_2$ is $1/d_{\text{ff}}$. Replacing a ReLU layer of width $4d$ by a ReGLU layer of width
+$8d/3$ keeps this value: with gate and value both of variance $1/d$, $\mathbb E[\operatorname{ReLU}(p_i)^2q_i^2] =
+\frac12 \cdot 1$, so $\mathbb E\|\mathbf k\|_2^2 = d'_{\text{ff}}/2$ and the write again has $\mathbb E\|\mathbf m_t\|_2^2 =
+d/2$ when $\mathbf W_2$ has variance $1/d'_{\text{ff}}$. The bounds of the theorem are unchanged.
+:::
+::::
+
+:::: {.callout-note .exercises-fold collapse="true" title="Exercises"}
+The first exercise applies item 1 at a width where $8d/3$ is not an integer. It asks for the rounding that a
+hardware-friendly granularity imposes.
+
+::: {#exr-res-matched-512}
+#### Width 512
+
+For $d = 512$, compute $8d/3$, round it up to a multiple of $64$, and give the relative excess of parameters.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+$8 \times 512/3 = 1365.33$; the next multiple of $64$ is $1408 = 22 \times 64$; the excess is $1408/1365.33 - 1 = 3.1\%$ in
+the feed-forward layer, about $2.1\%$ of the block's matrix weights since the feed-forward layer holds two thirds of them.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the feed-forward parameter counts of two tiny configurations at $d = 512$, GELU of width 2048
+and SwiGLU of width 1408.
+:::
+::::
+:::
+
+The second exercise proves the divisibility statement of item 1 in a slightly more general form. It explains why the
+matched width is an integer for some model widths and not others.
+
+::: {#exr-res-matched-divisibility}
+#### When the matched width is an integer
+
+Show that $\frac{2k}3 d$ is an integer for every $d$ if $3 \mid 2k$, and otherwise exactly when $3 \mid d$, for a positive
+integer expansion ratio $k$. For which of $d = 576, 768, 1024, 2048, 4096$ is $8d/3$ an integer?
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+$3$ is prime, so $3 \mid 2kd$ if and only if $3 \mid 2k$ or $3 \mid d$; and $3 \mid 2k$ if and only if $3 \mid k$. For $k =
+4$, $3 \nmid 8$, so $8d/3$ is an integer exactly when $3 \mid d$: for $576$ and $768$, not for $1024$, $2048$ or $4096$,
+whose only prime factor is $2$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints, for configurations of widths 576, 768, 1024, 2048 and 4096, the matched width $8d/3$ and
+the width a tiny SwiGLU configuration rounds it to.
+:::
+::::
+:::
+
+The third exercise asks for the best width under a granularity constraint. It turns the rounding of the examples into
+a small optimisation.
+
+::: {#exr-res-matched-nearest}
+#### The nearest admissible width
+
+At $d = 2048$, among widths that are multiples of $256$, find the one whose gated layer is closest in parameters to the
+ordinary layer of width $4d$, and its relative error.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The parameter difference $3dd' - 8d^2$ is proportional to $d' - 8d/3 = d' - 5461.33$. The neighbouring multiples of $256$
+are $5376$ and $5632$, at distances $85.33$ and $170.67$, so $5376$ is the closest, with $5376/5461.33 - 1 = -1.56\%$
+parameters in the feed-forward layer. Rounding up instead gives $+3.1\%$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the feed-forward parameter counts of tiny SwiGLU configurations of width 5376 and 5632 at
+$d = 2048$, next to $8d^2$.
+:::
+::::
+:::
+
+The fourth exercise derives the operation counts of item 2 in full. It is the computation in the proof, done for the
+general case with activation costs.
+
+::: {#exr-res-matched-op-count}
+#### Exact operation counts
+
+Suppose one evaluation of $\phi$ or $\psi$ costs $c$ operations. Give the exact operation counts of both layers at
+$d'_{\text{ff}} = \frac23 d_{\text{ff}}$, and their difference.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Ordinary: $2dd_{\text{ff}} + (2dd_{\text{ff}} - d_{\text{ff}} - d) + cd_{\text{ff}} = 4dd_{\text{ff}} + (c - 1)d_{\text{ff}} -
+d$. Gated: $2dd_{\text{ff}} + (2dd_{\text{ff}} - \frac43d_{\text{ff}} - d) + \frac23cd_{\text{ff}} + \frac23d_{\text{ff}} =
+4dd_{\text{ff}} + (\frac23c - \frac23)d_{\text{ff}} - d$. The ordinary layer costs $\frac{c - 1}{3}d_{\text{ff}}$ more, a
+fraction $(c - 1)/(12d)$ of the total: $0.1\%$ for $c = 10$ and $d = 768$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the floating-point operation counts per token of the feed-forward layers of a GELU and a
+SwiGLU tiny configuration at matched parameters.
+:::
+::::
+:::
+
+The fifth exercise matches operations instead of parameters when the activation is costly. It shows that the answer
+differs from $\frac23$ only by terms of order $1/d$.
+
+::: {#exr-res-matched-flops}
+#### Matching operations instead of parameters
+
+With the counts of the previous exercise, find the width $d'_{\text{ff}}$ at which the gated layer has exactly the operation
+count of the ordinary layer of width $d_{\text{ff}}$, and show that $d'_{\text{ff}}/d_{\text{ff}} = \frac23 + O(c/d)$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+For general $d'$ the gated count is $3dd' + (3dd' - 2d' - d) + cd' + d' = 6dd' + (c - 1)d' - d$. Setting it equal to
+$4dd_{\text{ff}} + (c - 1)d_{\text{ff}} - d$ gives $d'(6d + c - 1) = d_{\text{ff}}(4d + c - 1)$, so
+$$\frac{d'}{d_{\text{ff}}} = \frac{4d + c - 1}{6d + c - 1} = \frac23 + \frac{(c - 1)/3}{6d + c - 1}.$$
+The correction is $O(c/d)$: for $c = 10$, $d = 768$ it is $0.00065$, a change of about $2$ hidden units at $d_{\text{ff}} =
+3072$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the operation counts of a GELU layer of width 3072 and of SwiGLU layers of widths 2048 and
+2050 at $d = 768$.
+:::
+::::
+:::
+
+The sixth exercise compares whole blocks with biases and normalisations, extending item 3. It shows how the lower-order
+terms differ between the two common designs.
+
+::: {#exr-res-matched-full-blocks}
+#### Whole blocks
+
+Compare the parameter counts of the GPT-2 style block ($12d^2 + 13d$, @exr-res-stream-block-parameters) and the modern block of
+@exr-res-gated-modern-block with $d_{\text{ff}} = 8d/3$, as functions of $d$, and give their ratio at $d = 576$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+The modern block has $4d^2 + 3d \cdot \frac{8d}3 + 2d = 12d^2 + 2d$ parameters. The difference is $11d$, and the ratio
+$(12d^2 + 2d)/(12d^2 + 13d) = (12d + 2)/(12d + 13)$, which is $6914/6925 = 0.9984$ at $d = 576$. The two designs have the
+same size to within a few tenths of a percent at any realistic width.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the per-block parameter counts of two tiny configurations at $d = 576$, one GPT-2 style and
+one with RMS normalisation and SwiGLU of width 1536.
+:::
+::::
+:::
+
+The seventh exercise checks the proposition on the feed-forward layers of a whole model. It uses the shape of
+SmolLM2-135M.
+
+::: {#exr-res-matched-model}
+#### All feed-forward layers of a model
+
+For $D = 30$ blocks of width $d = 576$, give the total number of feed-forward parameters with SwiGLU of width $1536$ and with
+GELU of width $2304$, and their share of $134\,515\,008$ parameters.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Both are $30 \times 8 \times 576^2 = 30 \times 2\,654\,208 = 79\,626\,240$, which is $59.2\%$ of $134\,515\,008$. The feed-forward
+layers hold most of the parameters of the model; the embedding matrix, $49\,152 \times 576 = 28\,311\,552$, holds $21\%$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: sums the feed-forward parameters in the architecture summary of SmolLM2-135M and prints their share
+of the total.
+:::
+::::
+:::
+
+The eighth exercise asks the converse of item 1: for a given parameter budget, which widths are possible. It makes the
+trade-off between width and gating explicit.
+
+::: {#exr-res-matched-budget}
+#### A fixed budget
+
+A feed-forward layer may use at most $8d^2$ parameters. Show that the largest hidden width is $4d$ for an ordinary layer
+and $\lfloor 8d/3\rfloor$ for a gated one, and that the gated layer of maximal width wastes fewer than $3d$ parameters of
+the budget.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Proof
+
+The constraints are $2dd_{\text{ff}} \le 8d^2$, that is $d_{\text{ff}} \le 4d$, and $3dd' \le 8d^2$, that is $d' \le 8d/3$;
+widths are integers, so the maxima are $4d$ and $\lfloor 8d/3\rfloor$. The unused budget is $8d^2 - 3d\lfloor 8d/3\rfloor =
+3d(8d/3 - \lfloor 8d/3\rfloor) < 3d$, and is $0$, $d$ or $2d$ according to $8d \bmod 3$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the largest SwiGLU width of a tiny configuration whose feed-forward parameter count does not
+exceed $8d^2$, for $d = 512, 576$ and $1024$.
+:::
+::::
+:::
+
+The ninth exercise looks at the activations stored for the backward pass, which the parameter count does not see. It
+compares the two layers at matched parameters.
+
+::: {#exr-res-matched-activations}
+#### Activations kept for the backward pass
+
+To compute the gradients of @exm-res-gated-gradients, a gated layer keeps $\mathbf p$, $\mathbf q$ and $\mathbf k$ for each
+token; an ordinary layer keeps $\mathbf W_1\mathbf x$ and $\phi(\mathbf W_1\mathbf x)$. Count the stored numbers per token
+at matched parameters with $d_{\text{ff}} = 4d$.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Ordinary: $2d_{\text{ff}} = 8d$. Gated: $3d'_{\text{ff}} = 3 \cdot \frac{8d}3 = 8d$. The same count, by the same factor
+$\frac32 \cdot \frac23 = 1$ as the parameters. Implementations that recompute $\phi(\mathbf p)$ instead of storing $\mathbf
+k$, or store $\phi(\mathbf p)$ as well, change these numbers by $d'_{\text{ff}}$.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the activation memory per token of the feed-forward layers of a GELU and a SwiGLU tiny
+configuration at matched parameters.
+:::
+::::
+:::
+
+The last exercise combines everything in this section in one count: normalisation, the residual stream and the
+matched gated layer, for a real model whose attention also uses fewer key-value heads than query heads. It reproduces
+the exact parameter count of SmolLM2-135M.
+
+::: {#exr-res-matched-smollm-total}
+#### The parameters of SmolLM2-135M
+
+SmolLM2-135M has $d = 576$, $D = 30$, $h = 9$ query heads of dimension $d_k = 64$, $h_{\text{kv}} = 3$ key-value heads, a
+SwiGLU layer of width $1536$, RMS normalisations with gain only, no biases, and a vocabulary of $V = 49\,152$ whose embedding
+matrix is also used as the output layer. Compute its number of parameters.
+:::
+
+::: {.callout-note .solution collapse="true" title="Solution"}
+:::: {.panel-tabset .solution-tabs}
+## Solution
+
+Attention: queries and output $2d^2 = 663\,552$, keys and values $2 \times d \times h_{\text{kv}}d_k = 2 \times 576 \times 192 =
+221\,184$, together $884\,736$. SwiGLU: $3 \times 576 \times 1536 = 2\,654\,208$. Normalisations: $2 \times 576 = 1152$. One block:
+$3\,540\,096$; thirty blocks: $106\,202\,880$. Embedding: $49\,152 \times 576 = 28\,311\,552$, counted once because it is
+shared with the output layer; final normalisation: $576$. Total: $134\,515\,008$, the number of parameters stored in the
+model's weights. With $8d/3$ as the width, the feed-forward layers alone account for $59\%$ of it.
+
+## Python
+
+::: {.code-pending}
+Pending scikit-ai #22: prints the architecture summary of SmolLM2-135M with the parameter count of each component and the
+total, which should be 134 515 008.
+:::
+::::
+:::
+::::

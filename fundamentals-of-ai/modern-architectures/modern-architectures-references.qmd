@@ -1,0 +1,42 @@
+---
+pagetitle: "References"
+---
+
+# References {#sec-modern-architectures-references}
+
+The chapter cites the following works, with the parts it uses.
+
+- @bishop2024deeplearning [Secs. 7.4.2-7.4.3, 9.5, 12.1.6-12.1.9, 12.2.4 and 12.3, Exercises 12.4-12.16]: layer
+  normalisation and residual connections; multi-head attention, its cost and positional encoding; decoder, encoder and
+  sequence-to-sequence transformers and large language models.
+- @raschkaBuildLargeLanguage2025 [Secs. 1.4-1.6, 2.8, 3.5, 4.1-4.7 and App. C]: the GPT model, token and position
+  embeddings, causal attention, layer normalisation, the GELU feed-forward layer, shortcut connections and the parameter
+  counts of the GPT-2 sizes.
+- @kamathLargeLanguageModels2024 [Secs. 2.3.4, 2.3.10.5, 2.5.3, 2.6, 10.2.2 and 10.2.6]: positional encodings, banded
+  sparse and multi-query attention, encoder, decoder and prefix architectures, the model families and Mixtral, long
+  context and post-attention architectures.
+- @sansevieroHandsOnGenerativeAI2025 [Ch. 10, pp. 352-356]: long contexts, and mixtures of experts in practice.
+- @mallDeepLearningScale2024 [Ch. 13, pp. 401-404]: foundation models.
+- @murphy2023probabilistic [Secs. 8.2.3.4, 16.2.4-16.2.5, 29.1 and 29.6.2]: the parallel scan for Kalman smoothing,
+  normalisation layers, state-space models and linear dynamical systems.
+- @vaswani2017attention [Secs. 3.1-3.5]: the original transformer and its post-norm block.
+- @brownLanguageModelsAre2020 [Sec. 2.1]: GPT-3 keeps the architecture and tokenization of GPT-2.
+- @xiongLayerNormalizationTransformer2020 [Secs. 3.1-3.4 and Apps. B-E]: pre-norm against post-norm at initialisation,
+  with the gradient bounds and their proofs.
+- @zhangRootMeanSquare2019 [Secs. 3-5]: RMSNorm, its invariances and its speed.
+- @shazeerGLUVariantsImprove2020 [Secs. 1-3]: gated feed-forward layers and the two-thirds width rule.
+- @suRoFormerEnhancedTransformer2021 [Secs. 2.2-3.4.3]: rotary position embedding, its relative form and the bound
+  behind its long-term decay.
+- @pressTrainShortTest2021 [Secs. 1-4.2 and App. A.2]: ALiBi, its slopes and its extrapolation.
+- @shazeerFastTransformerDecoding2019 [Secs. 2.3-4.3]: the cost of incremental decoding and multi-query attention.
+- @ainslieGQATrainingGeneralized2023 [Secs. 2.1-3.3]: grouped-query attention and uptraining by mean pooling.
+- @shazeerOutrageouslyLargeNeural2017 [Secs. 2-5 and Apps. A, C.1]: the sparsely gated mixture of experts, noisy
+  top-k gating and the importance loss.
+- @fedusSwitchTransformersScaling2021 [Secs. 2.1-2.2]: top-1 routing, expert capacity and the load-balancing loss.
+- @guEfficientlyModelingLong2021 [Secs. 2-3.4]: S4, its discretisations and its convolution kernel.
+- @guMambaLinearTimeSequence2023 [Secs. 2-3.6, 4.1.2, 4.5 and Apps. C-D]: selective state-space models, Theorem 1 on
+  gating, and the parallel scan.
+- @chenExtendingContextWindow2023 [Secs. 1-3.3 and Apps. A-C]: position interpolation and its Theorem 2.1, whose
+  proof the chapter corrects.
+- @liuLostMiddleHow2023 [Sec. 1 and Fig. 1]: how the position of the relevant document in a long context affects
+  accuracy.

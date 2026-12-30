@@ -1,0 +1,9 @@
+---
+pagetitle: "Vision-language models"
+---
+
+# Vision-language models {#sec-vision-language-models}
+
+This chapter is in preparation.
+
+<!-- Planned: vision transformers, contrastive image-text pretraining, connecting encoders to language models and multimodal tokens. Sections, sources and blocking scikit-ai issues: openspec/coverage/fundamentals-of-ai.md -->

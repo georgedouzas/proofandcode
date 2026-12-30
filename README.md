@@ -62,6 +62,14 @@ command:
     uv venv --python 3.12 .venv-complexity && uv pip install --python .venv-complexity/bin/python -r complexity-science/requirements.lock
     uv venv --python 3.12 .venv-systems && uv pip install --python .venv-systems/bin/python -r system-design/requirements.lock
 
+Fundamentals of AI runs its code blocks with scikit-ai in `.venv-ai`, offline, on models pinned in
+`fundamentals-of-ai/models.lock` (about 2.5 GB, cached in `HF_HOME`, default `~/.cache/tutorials-hf`):
+
+    uv venv --python 3.12 .venv-ai && uv pip install --python .venv-ai/bin/python -r fundamentals-of-ai/requirements.lock && .venv-ai/bin/python fundamentals-of-ai/prefetch_models.py
+
+`fundamentals-of-ai/_run.sh` is its runner (offline, fixed thread count); `prefetch_models.py --check` loads every model
+offline and reports the cache size. Weights are never committed.
+
 `.venv-complexity` holds scikit-complexity 0.9.0 and powerlaw (about 2.6 GB); `.venv-systems` holds SimPy, NumPy and
 matplotlib. Diagrams need D2 v0.9.0 on the `PATH`. A tutorial whose environment is missing is reported as "not
 checked", and the others are still checked.
