@@ -22,7 +22,7 @@
   `huggingface_hub`, `peft`, `diffusers`, `accelerate`, NumPy, matplotlib. Write `fundamentals-of-ai/requirements.lock`
   and a one-line setup command in `README.md`. Verify: the environment builds from the lock file, and `import skai, torch,
   transformers, peft, diffusers` succeeds; a `TextToTextGenerator` with a small pinned model answers offline.
-- [x] 2.2 Write `fundamentals-of-ai/_run.sh`. It sets `HF_HOME` (default `~/.cache/tutorials-hf`),
+- [x] 2.2 Write `fundamentals-of-ai/_run.sh`. It sets `HF_HOME` (default `~/.cache/proofandcode-hf`),
   `HF_HUB_OFFLINE=1`, `TOKENIZERS_PARALLELISM=false` and a fixed thread count, then runs `.venv-ai/bin/python`. Write
   `fundamentals-of-ai/_software.yml` with the Python profile of D4 and that runner. Verify: a sample chapter block run
   by `check_content.py --run` prints its output, and a missing environment reports "not checked" for this tutorial

@@ -79,7 +79,7 @@ See proposal.md for why. The relevant current state:
   - a runner timeout of 120 s per block, as in the other Python tutorials.
 - **Runner command.** The runner command is a small wrapper, `fundamentals-of-ai/_run.sh`. It sets the
   environment, then executes `.venv-ai/bin/python`. The variables it sets:
-  - `HF_HOME` outside the repository, by default `~/.cache/tutorials-hf`;
+  - `HF_HOME` outside the repository, by default `~/.cache/proofandcode-hf`;
   - `HF_HUB_OFFLINE=1`;
   - `TOKENIZERS_PARALLELISM=false`;
   - a fixed thread count.

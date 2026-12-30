@@ -84,7 +84,7 @@ Other libraries:
   written.
 
 The Python libraries are installed, at the versions the pages were computed with, into the `.venv-systems`
-environment by one command run from the root of the [repository](https://github.com/georgedouzas/tutorials) (Python
+environment by one command run from the root of the [repository](https://github.com/georgedouzas/proofandcode) (Python
 3.12 and [uv](https://docs.astral.sh/uv/) required):
 
 ```bash

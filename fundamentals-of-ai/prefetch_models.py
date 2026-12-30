@@ -14,7 +14,7 @@ import sys
 import time
 from pathlib import Path
 
-os.environ.setdefault("HF_HOME", str(Path.home() / ".cache" / "tutorials-hf"))
+os.environ.setdefault("HF_HOME", str(Path.home() / ".cache" / "proofandcode-hf"))
 LOCK = Path(__file__).with_name("models.lock")
 CONFIG = ["*.json", "*.txt", "*.model", "*.jinja", "*.py"]
 

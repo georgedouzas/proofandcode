@@ -14,13 +14,13 @@ website:
   navbar:
     right:
       - icon: github
-        href: https://github.com/georgedouzas/tutorials
+        href: https://github.com/georgedouzas/proofandcode
         aria-label: GitHub
   page-footer:
     left: "Tutorials"
     right:
       - icon: github
-        href: https://github.com/georgedouzas/tutorials
+        href: https://github.com/georgedouzas/proofandcode
         aria-label: GitHub
   # One sidebar per tutorial (id = its folder), selected by the folder's _metadata.yml; the home page has none.
   # _filters/harvest.py reads every page listed here.

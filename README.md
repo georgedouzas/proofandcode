@@ -63,7 +63,7 @@ command:
     uv venv --python 3.12 .venv-systems && uv pip install --python .venv-systems/bin/python -r system-design/requirements.lock
 
 Fundamentals of AI runs its code blocks with scikit-ai in `.venv-ai`, offline, on models pinned in
-`fundamentals-of-ai/models.lock` (about 2.5 GB, cached in `HF_HOME`, default `~/.cache/tutorials-hf`):
+`fundamentals-of-ai/models.lock` (about 2.5 GB, cached in `HF_HOME`, default `~/.cache/proofandcode-hf`):
 
     uv venv --python 3.12 .venv-ai && uv pip install --python .venv-ai/bin/python -r fundamentals-of-ai/requirements.lock && .venv-ai/bin/python fundamentals-of-ai/prefetch_models.py
 

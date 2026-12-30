@@ -96,7 +96,7 @@ are installed with scikit-complexity, which uses them for its agent solver and i
 them only through scikit-complexity.
 
 All of them are installed, at the versions the pages were computed with, by one command run from the root of the
-[repository](https://github.com/georgedouzas/tutorials) (Python 3.12 and [uv](https://docs.astral.sh/uv/) required):
+[repository](https://github.com/georgedouzas/proofandcode) (Python 3.12 and [uv](https://docs.astral.sh/uv/) required):
 
 ```bash
 uv venv --python 3.12 .venv-complexity && uv pip install --python .venv-complexity/bin/python -r complexity-science/requirements.lock
